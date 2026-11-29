@@ -1,9 +1,10 @@
 import { Module } from '@nestjs/common';
 import { GamesModule } from '../games/games.module';
+import { HealthController } from './health.controller';
 import { ContentController, PublicController } from './public.controller';
 
 @Module({
   imports: [GamesModule],
-  controllers: [PublicController, ContentController],
+  controllers: [PublicController, ContentController, HealthController],
 })
 export class PublicModule {}

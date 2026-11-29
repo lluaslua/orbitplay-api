@@ -1,11 +1,14 @@
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { JwtService } from '@nestjs/jwt';
 import { Test } from '@nestjs/testing';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import request from 'supertest';
 import WebSocket from 'ws';
 import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/app.setup';
+import { RateLimitStore } from '../src/common/security/rate-limit.guard';
+import { pageArgs } from '../src/common/pagination/pagination';
+import { TokenService } from '../src/common/security/token.service';
 import { passwordProblem } from '../src/common/security/password-policy';
 import { assertPlausibleEvents } from '../src/common/security/telemetry-limits';
 import { assinaturaConfere } from '../src/common/storage/upload-filters';
@@ -24,6 +27,8 @@ async function criarApp(rateLimit: boolean): Promise<NestExpressApplication> {
   configureApp(app);
   await app.init();
   await app.get(PrismaService).user.updateMany({ data: { failedLoginCount: 0, lockedUntil: null } });
+  // Os contadores do rate limit vivem no banco: cada app de teste começa sem as janelas da rodada anterior.
+  await app.get(PrismaService).rateLimitWindow.deleteMany();
   return app;
 }
 
@@ -148,19 +153,27 @@ describe('Segurança da API (e2e)', () => {
   });
 
   describe('Mass assignment e escalada de privilégio', () => {
-    it('cadastro ignora role de administrador e campos internos', async () => {
+    it('cadastro recusa role de administrador e campos internos sem criar a conta', async () => {
       const email = `ma-${Date.now()}@teste.orbitplay.com`;
       await api()
         .post('/api/auth/register')
         .send({ role: 'OWNER', name: 'X', email, password: SENHA_BOA })
         .expect(400);
 
-      const { body } = await api()
+      // Campo que não faz parte do contrato derruba o pedido inteiro: nada é gravado.
+      await api()
         .post('/api/auth/register')
         .send({
           role: 'PLAYER', name: 'Mass', email, password: SENHA_BOA, birthDate: '2000-01-01', location: 'BRASIL',
           status: 'ACTIVE', studioPermission: 'MANAGE', teamPermissions: ['MANAGE_USERS'], balanceCents: 999999, xp: 99999, id: 'studio-001',
         })
+        .expect(400);
+      expect(await app.get(PrismaService).user.findUnique({ where: { email } })).toBeNull();
+
+      // Sem os campos internos, o cadastro normal segue valendo e sai com o papel certo.
+      const { body } = await api()
+        .post('/api/auth/register')
+        .send({ role: 'PLAYER', name: 'Mass', email, password: SENHA_BOA, birthDate: '2000-01-01', location: 'BRASIL' })
         .expect(201);
       const user = await app.get(PrismaService).user.findUniqueOrThrow({ where: { email }, include: { player: true } });
       expect(user.role).toBe('PLAYER');
@@ -171,12 +184,12 @@ describe('Segurança da API (e2e)', () => {
       expect(user.player?.balanceCents ?? 0).toBe(0);
     });
 
-    it('PATCH /me só muda nome e idioma (papel, saldo e permissão são ignorados)', async () => {
+    it('PATCH /me só muda nome e idioma (papel, saldo e permissão são recusados)', async () => {
       await api()
         .patch('/api/me')
         .set(auth(jogador))
         .send({ name: 'Jogador Renomeado', role: 'ADMIN', studioPermission: 'MANAGE', balanceCents: 1_000_000, xp: 1_000_000 })
-        .expect(200);
+        .expect(400);
       const user = await app.get(PrismaService).user.findUniqueOrThrow({ where: { email: 'player@orbitplay.com' }, include: { player: true } });
       expect(user.role).toBe('PLAYER');
       expect(user.studioPermission).toBeNull();
@@ -299,6 +312,21 @@ describe('Segurança da API (e2e)', () => {
       expect(negado.status).toBe(403);
       const permitido = await api().post(`/api/studio/access/users/${igual.id}/password`).set(auth(token)).send({ password: 'Nova#Senha-2030' });
       expect(permitido.status).toBe(200);
+    });
+  });
+
+  describe('Paginação e link do vídeo', () => {
+    it('lista sem page nem pageSize devolve a primeira página de 50 e o total em X-Total-Count', () => {
+      expect(pageArgs({})).toEqual({ skip: 0, take: 50 });
+      expect(pageArgs({ page: 3, pageSize: 10 })).toEqual({ skip: 20, take: 10 });
+    });
+
+    it('link de vídeo sem a conta que o pediu é recusado, mesmo assinado e dentro do prazo', async () => {
+      const tokens = app.get(TokenService);
+      const semDono = await tokens.sign('video', { sub: 'sessao-qualquer', purpose: 'session-video' }, 60);
+      await api().get(`/api/sessions/sessao-qualquer/video?token=${semDono}`).expect(401);
+      const contaInexistente = await tokens.sign('video', { sub: 'sessao-qualquer', purpose: 'session-video', uid: 'nao-existe' }, 60);
+      await api().get(`/api/sessions/sessao-qualquer/video?token=${contaInexistente}`).expect(401);
     });
   });
 
@@ -524,14 +552,149 @@ describe('Segurança da API (e2e)', () => {
         ws.on('error', () => undefined);
       });
 
-    it('recusa sem token, com token na URL, com token inválido e com origem não permitida; aceita pelo subprotocolo', async () => {
+    const pedirTicket = async (token: string, jogo = gameA) =>
+      (await api().post(`/api/games/${jogo}/community/ws-ticket`).set(auth(token)).expect(200)).body.ticket as string;
+
+    it('recusa sem ticket, com ticket na URL, com lixo e com origem não permitida; aceita o ticket pelo subprotocolo', async () => {
       const base = `ws://127.0.0.1:${porta}/api/community/ws?gameId=${gameA}`;
       expect(await abrir(base)).toBe('401');
-      expect(await abrir(`${base}&token=${estudioA}`)).toBe('401');
+      expect(await abrir(`${base}&token=${await pedirTicket(estudioA)}`)).toBe('401');
       expect(await abrir(base, ['orbit.v1', 'lixo.lixo.lixo'])).toBe('401');
-      expect(await abrir(base, ['orbit.v1', estudioA], 'https://evil.example')).toBe('403');
-      expect(await abrir(base, ['orbit.v1', estudioB])).toBe('403');
-      expect(await abrir(base, ['orbit.v1', estudioA], 'http://localhost:5173')).toBe('aberto');
+      // A origem é conferida antes de gastar o ticket.
+      expect(await abrir(base, ['orbit.v1', await pedirTicket(estudioA)], 'https://evil.example')).toBe('403');
+      expect(await abrir(base, ['orbit.v1', await pedirTicket(estudioA)], 'http://localhost:5173')).toBe('aberto');
+    });
+
+    it('o JWT de acesso não abre o socket: só o ticket de 30 s', async () => {
+      const base = `ws://127.0.0.1:${porta}/api/community/ws?gameId=${gameA}`;
+      expect(await abrir(base, ['orbit.v1', estudioA])).toBe('401');
+    });
+
+    it('o ticket é de uso único', async () => {
+      const base = `ws://127.0.0.1:${porta}/api/community/ws?gameId=${gameA}`;
+      const ticket = await pedirTicket(estudioA);
+      expect(await abrir(base, ['orbit.v1', ticket])).toBe('aberto');
+      expect(await abrir(base, ['orbit.v1', ticket])).toBe('401');
+    });
+
+    it('o ticket só vale para o jogo para o qual foi pedido', async () => {
+      const outroJogo = (await api().get('/api/games').set(auth(estudioA)).expect(200)).body.find((g: { id: string }) => g.id !== gameA)?.id as string | undefined;
+      if (!outroJogo) return;
+      const ticket = await pedirTicket(estudioA, outroJogo).catch(() => null);
+      if (!ticket) return;
+      expect(await abrir(`ws://127.0.0.1:${porta}/api/community/ws?gameId=${gameA}`, ['orbit.v1', ticket])).toBe('401');
+    });
+
+    it('quem não tem acesso ao chat nem recebe ticket', async () => {
+      await api().post(`/api/games/${gameA}/community/ws-ticket`).set(auth(estudioB)).expect(403);
+      await api().post(`/api/games/${gameA}/community/ws-ticket`).expect(401);
+    });
+
+    it('logout entre o pedido e a conexão derruba a conexão: o ticket nasce preso ao token de acesso', async () => {
+      const outro = await login('studio@orbitplay.com', 'STUDIO');
+      const ticket = await pedirTicket(outro);
+      await api().post('/api/auth/logout').set(auth(outro)).expect(200);
+      expect(await abrir(`ws://127.0.0.1:${porta}/api/community/ws?gameId=${gameA}`, ['orbit.v1', ticket])).toBe('401');
+    });
+  });
+
+  describe('Verificação de e-mail no cadastro', () => {
+    let verificado: NestExpressApplication;
+    const vapi = () => request(verificado.getHttpServer());
+    const prisma = () => verificado.get(PrismaService);
+    const hash = (valor: string) => createHash('sha256').update(valor).digest('hex');
+    const cadastro = (email: string) => ({ role: 'PLAYER', name: 'Nova Pessoa', email, password: SENHA_BOA, birthDate: '2000-01-01', location: 'BRASIL' });
+    /** O código só existe por e-mail; o teste grava um conhecido no lugar, como se o e-mail tivesse chegado. */
+    const definirCodigo = async (email: string, codigo: string) => {
+      const user = await prisma().user.findUniqueOrThrow({ where: { email } });
+      await prisma().emailVerification.update({ where: { userId: user.id }, data: { codeHash: hash(codigo) } });
+    };
+
+    beforeAll(async () => {
+      process.env.EMAIL_VERIFICATION = 'true';
+      verificado = await criarApp(false);
+    });
+    afterAll(async () => {
+      await verificado.close();
+      delete process.env.EMAIL_VERIFICATION;
+    });
+
+    it('cadastro novo não devolve sessão: a conta fica pendente até o código', async () => {
+      const email = `pendente-${Date.now()}@teste.orbitplay.com`;
+      const r = await vapi().post('/api/auth/register').send(cadastro(email)).expect(201);
+      expect(r.body).toEqual({ email, verificationRequired: true });
+      const user = await prisma().user.findUniqueOrThrow({ where: { email } });
+      expect(user.status).toBe('PENDING');
+      expect(await prisma().emailVerification.count({ where: { userId: user.id } })).toBe(1);
+      await vapi().post('/api/auth/login').send({ email, password: SENHA_BOA, role: 'PLAYER' }).expect(403);
+    });
+
+    it('convite para e-mail que já tem conta em outro estúdio não confirma que a conta existe', async () => {
+      const estudio = await vapi().post('/api/auth/login').send({ email: 'studio@orbitplay.com', password: '123456', role: 'STUDIO' }).expect(200);
+      const r = await vapi()
+        .post('/api/studio/access/users')
+        .set(auth(estudio.body.token))
+        .send({ email: 'player@orbitplay.com' })
+        .expect(409);
+      expect(r.body.code).toBe('INVITE_NOT_POSSIBLE');
+      expect(r.body.message).not.toMatch(/já existe uma conta/i);
+    });
+
+    it('e-mail já cadastrado recebe a mesma resposta de um novo: o cadastro não revela quem tem conta', async () => {
+      const novo = await vapi().post('/api/auth/register').send(cadastro(`novo-${Date.now()}@teste.orbitplay.com`)).expect(201);
+      const existente = await vapi().post('/api/auth/register').send(cadastro('player@orbitplay.com')).expect(201);
+      expect(Object.keys(existente.body)).toEqual(Object.keys(novo.body));
+      expect(existente.body).toEqual({ email: 'player@orbitplay.com', verificationRequired: true });
+      // A conta que já existia continua intacta.
+      const conta = await prisma().user.findUniqueOrThrow({ where: { email: 'player@orbitplay.com' } });
+      expect(conta.status).toBe('ACTIVE');
+    });
+
+    it('o código certo ativa a conta e já devolve a sessão', async () => {
+      const email = `ativa-${Date.now()}@teste.orbitplay.com`;
+      await vapi().post('/api/auth/register').send(cadastro(email)).expect(201);
+      await definirCodigo(email, '123456');
+      const r = await vapi().post('/api/auth/verify-email').send({ email, code: '123456' }).expect(200);
+      expect(typeof r.body.token).toBe('string');
+      expect((await prisma().user.findUniqueOrThrow({ where: { email } })).status).toBe('ACTIVE');
+      expect(await prisma().emailVerification.count({ where: { user: { email } } })).toBe(0);
+      await vapi().get('/api/auth/me').set(auth(r.body.token)).expect(200);
+    });
+
+    it('5 palpites errados esgotam o código — mesmo o certo — e pedir outro código não devolve as tentativas', async () => {
+      const email = `forca-${Date.now()}@teste.orbitplay.com`;
+      await vapi().post('/api/auth/register').send(cadastro(email)).expect(201);
+      await definirCodigo(email, '654321');
+      for (let i = 0; i < 5; i++) await vapi().post('/api/auth/verify-email').send({ email, code: '000000' }).expect(400);
+      await vapi().post('/api/auth/verify-email').send({ email, code: '654321' }).expect(400);
+      await vapi().post('/api/auth/resend-code').send({ email }).expect(200);
+      const user = await prisma().user.findUniqueOrThrow({ where: { email } });
+      const registro = await prisma().emailVerification.findUniqueOrThrow({ where: { userId: user.id } });
+      expect(registro.attempts).toBe(5);
+      expect(registro.issuedCount).toBe(2);
+      await definirCodigo(email, '111222');
+      await vapi().post('/api/auth/verify-email').send({ email, code: '111222' }).expect(400);
+    });
+
+    it('palpites em paralelo não passam do teto de tentativas', async () => {
+      const email = `paralelo-${Date.now()}@teste.orbitplay.com`;
+      await vapi().post('/api/auth/register').send(cadastro(email)).expect(201);
+      await definirCodigo(email, '246810');
+      const respostas = await Promise.all(Array.from({ length: 12 }, () => vapi().post('/api/auth/verify-email').send({ email, code: '000000' })));
+      expect(respostas.every((r) => r.status === 400)).toBe(true);
+      const user = await prisma().user.findUniqueOrThrow({ where: { email } });
+      expect((await prisma().emailVerification.findUniqueOrThrow({ where: { userId: user.id } })).attempts).toBe(5);
+    });
+
+    it('reenviar o código responde igual para qualquer e-mail e respeita o teto de e-mails por conta', async () => {
+      const inexistente = await vapi().post('/api/auth/resend-code').send({ email: `ninguem-${Date.now()}@teste.orbitplay.com` }).expect(200);
+      const ativa = await vapi().post('/api/auth/resend-code').send({ email: 'player@orbitplay.com' }).expect(200);
+      expect(Object.keys(ativa.body)).toEqual(Object.keys(inexistente.body));
+      const email = `teto-${Date.now()}@teste.orbitplay.com`;
+      await vapi().post('/api/auth/register').send(cadastro(email)).expect(201);
+      for (let i = 0; i < 8; i++) await vapi().post('/api/auth/resend-code').send({ email }).expect(200);
+      const user = await prisma().user.findUniqueOrThrow({ where: { email } });
+      expect((await prisma().emailVerification.findUniqueOrThrow({ where: { userId: user.id } })).issuedCount).toBe(5);
     });
   });
 
@@ -557,6 +720,8 @@ describe('Segurança da API (e2e)', () => {
     });
     afterAll(async () => {
       await limitado.get(PrismaService).user.updateMany({ data: { failedLoginCount: 0, lockedUntil: null } });
+      // Este bloco deixa janelas de login no banco: sem limpar, o próximo arquivo de teste herda o bloqueio.
+      await limitado.get(PrismaService).rateLimitWindow.deleteMany();
       await limitado.close();
       process.env.RATE_LIMIT_DISABLED = 'true';
     });
@@ -578,6 +743,27 @@ describe('Segurança da API (e2e)', () => {
       expect(rFantasma).toEqual(rExistente);
       // Senha certa também fica barrada durante o bloqueio.
       expect(await status({ ...existente, password: '123456' })).toBe(429);
+    });
+
+    it('as falhas de uma origem só trancam a conta quando passam do teto somado de todas as origens', async () => {
+      // O teste anterior errou a senha 5 vezes da mesma origem: ela está barrada, mas a conta em si não foi trancada.
+      const conta = await limitado.get(PrismaService).user.findUniqueOrThrow({ where: { email: 'owner@orbitplay.com' } });
+      expect(conta.lockedUntil).toBeNull();
+      expect(conta.failedLoginCount).toBe(5);
+    });
+
+    it('o contador de login é compartilhado: outra instância da API enxerga as falhas e um restart não as zera', async () => {
+      const prisma = limitado.get(PrismaService);
+      const chave = `teste-compartilhado:${Date.now()}`;
+      const a = new RateLimitStore(prisma);
+      const b = new RateLimitStore(prisma);
+      expect((await a.hit(chave, 2, 60_000)).exceeded).toBe(false);
+      expect((await b.hit(chave, 2, 60_000)).exceeded).toBe(false);
+      // A terceira falha, vinda da instância A, já passa do limite que a B ajudou a contar.
+      expect((await a.hit(chave, 2, 60_000)).exceeded).toBe(true);
+      expect((await new RateLimitStore(prisma).isBlocked(chave, 2)).blocked).toBe(true);
+      await b.clear(chave);
+      expect((await a.isBlocked(chave, 2)).blocked).toBe(false);
     });
 
     it('limita cadastro e recuperação por IP', async () => {

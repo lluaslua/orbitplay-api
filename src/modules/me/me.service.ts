@@ -30,7 +30,9 @@ export class MeService {
     try {
       const key = `avatars/${user.id}-${Date.now()}${IMAGE_TYPES[file.mimetype]}`;
       await this.storage.store(file.path, key, 'public');
+      const antes = await this.prisma.user.findUnique({ where: { id: user.id }, select: { avatarUrl: true } });
       await this.prisma.user.update({ where: { id: user.id }, data: { avatarUrl: this.storage.publicUrl(key) } });
+      await this.storage.removeByUrl(antes?.avatarUrl);
     } finally {
       await rm(file.path, { force: true });
     }

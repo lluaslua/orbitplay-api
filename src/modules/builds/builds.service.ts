@@ -5,7 +5,7 @@ import {
   UnprocessableEntityException,
   type OnModuleInit,
 } from '@nestjs/common';
-import { Prisma, type Build } from '@prisma/client';
+import { type Build } from '@prisma/client';
 import { rm } from 'node:fs/promises';
 import { extname } from 'node:path';
 import { GameAccessService } from '../../common/access/game-access.service';
@@ -19,6 +19,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { configAsManifest } from '../plugin/plugin.service';
 import type { UpdateBuildDto, UpdatePluginDto } from './dto/update-plugin.dto';
 import { scanBuild, toDetections } from './plugin-manifest';
+import { toJson, jsonList } from '../../common/json';
 
 @Injectable()
 export class BuildsService implements OnModuleInit {
@@ -123,8 +124,8 @@ export class BuildsService implements OnModuleInit {
       where: { id: build.id },
       data: {
         pluginEnabled: dto.enabled,
-        pluginTriggers: aplicar(build.pluginTriggers as unknown as PluginDetection[]) as unknown as Prisma.InputJsonValue,
-        pluginHeatmaps: aplicar(build.pluginHeatmaps as unknown as PluginDetection[]) as unknown as Prisma.InputJsonValue,
+        pluginTriggers: toJson(aplicar(jsonList<PluginDetection>(build.pluginTriggers))),
+        pluginHeatmaps: toJson(aplicar(jsonList<PluginDetection>(build.pluginHeatmaps))),
       },
     });
     return toBuildInfo(atualizada);
@@ -149,7 +150,7 @@ export class BuildsService implements OnModuleInit {
 
   async downloadPath(user: RequestUser, testId: string): Promise<{ path: string; fileName: string }> {
     const { build } = await this.buildOfParticipation(user, testId);
-    return { path: this.storage.pathOf(build.storageKey!, 'private'), fileName: build.fileName };
+    return { path: await this.storage.localPath(build.storageKey!), fileName: build.fileName };
   }
 
   private async buildOfParticipation(user: RequestUser, testId: string) {
@@ -199,8 +200,8 @@ export class BuildsService implements OnModuleInit {
             pluginDetected: !!scan.manifest,
             pluginEnabled: !!scan.manifest,
             pluginSdkVersion: scan.manifest?.sdkVersion ?? null,
-            pluginTriggers: triggers as unknown as Prisma.InputJsonValue,
-            pluginHeatmaps: heatmaps as unknown as Prisma.InputJsonValue,
+            pluginTriggers: toJson(triggers),
+            pluginHeatmaps: toJson(heatmaps),
           },
         }),
         this.prisma.game.update({ where: { id: gameId }, data: { buildVersion: version } }),
@@ -229,8 +230,8 @@ export function toBuildInfo(build: Build): BuildInfo {
       detected: build.pluginDetected,
       enabled: build.pluginEnabled,
       sdkVersion: build.pluginSdkVersion,
-      triggers: build.pluginTriggers as unknown as PluginDetection[],
-      heatmaps: build.pluginHeatmaps as unknown as PluginDetection[],
+      triggers: jsonList<PluginDetection>(build.pluginTriggers),
+      heatmaps: jsonList<PluginDetection>(build.pluginHeatmaps),
     },
     createdAt: build.createdAt.toISOString(),
   };

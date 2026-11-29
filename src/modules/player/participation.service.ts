@@ -8,28 +8,28 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import { Prisma, type TestQuestion } from '@prisma/client';
-import { ELITE_TIER, TEXT_QUESTION_TYPES } from '../../common/constants/domain.constants';
+import { ELITE_TIER } from '../../common/constants/domain.constants';
 import { ErrorCode } from '../../common/constants/error-codes';
 import type { RequestUser } from '../../common/interfaces/jwt-payload.interface';
-import {
-  DEFAULT_PLAY_RULES,
-  DEFAULT_REWARD_BONUSES,
-  DEFAULT_TIER_RULES,
-  DEFAULT_XP_RULES,
-} from '../../common/settings/settings.defaults';
+import { DEFAULT_PLAY_RULES } from '../../common/settings/settings.defaults';
 import { SettingsService } from '../../common/settings/settings.service';
+import { AnswerFilesService } from '../../common/storage/answer-files.service';
 import { StorageService } from '../../common/storage/storage.service';
-import { clamp, ratio, round } from '../../common/utils/numbers';
 import { runsOn } from '../../common/utils/platform';
-import type { Participation, Platform, QuestionType, SessionOutcome, SessionResult } from '../../contracts';
+import type { Participation, Platform, SessionResult } from '../../contracts';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AnalysisService } from '../analysis/analysis.service';
 import { blocksForm, playStatus } from '../gameplay/play-status';
 import { NotificationsService } from '../notifications/notifications.service';
 import { AchievementsService } from './achievements.service';
 import type { SubmitSessionDto } from './dto/submit-session.dto';
-import { rewardFor, scoreFeedback, tierFor, xpFor, type AnswerValue } from './feedback-score';
+import { tierFor, type AnswerValue } from './feedback-score';
+import { advanceProgress } from './progression';
+import { RewardService } from './reward.service';
+import { ratingFrom, requiredAnswers } from './session-answers';
+import { buildSessionResult } from './session-result';
 import { participationInclude, toParticipation } from './participation.mapper';
+import { toJson, jsonObject } from '../../common/json';
 
 /** Começar e enviar um teste — as duas escritas do jogador que mexem em vaga, XP e dinheiro. */
 @Injectable()
@@ -41,8 +41,10 @@ export class ParticipationService {
     private readonly achievements: AchievementsService,
     private readonly analysis: AnalysisService,
     private readonly settings: SettingsService,
+    private readonly rewards: RewardService,
     private readonly notifications: NotificationsService,
     private readonly storage: StorageService,
+    private readonly answerFiles: AnswerFilesService,
   ) {}
 
   /**
@@ -136,7 +138,7 @@ export class ParticipationService {
     if (!participacao || participacao.id !== dto.participationId) {
       throw new NotFoundException({ message: 'Participação não encontrada.' });
     }
-    if (participacao.session) return participacao.session.result as unknown as SessionResult;
+    if (participacao.session) return jsonObject<SessionResult>(participacao.session.result, 'Session.result');
     if (participacao.status !== 'IN_PROGRESS') {
       throw new ConflictException({ message: 'Esta participação não está em andamento.', code: ErrorCode.NOT_IN_PROGRESS });
     }
@@ -159,37 +161,20 @@ export class ParticipationService {
     await this.assertPlausibleSubmission(participacao.id, participacao.startedAt, dto, !jogo);
 
     const respostas = await this.storeFiles(participacao.id, teste.questions, requiredAnswers(teste.questions, dto.answers));
-    // Só resposta escrita conta como texto na nota; data, hora, link de arquivo e escolhas contam como preenchidas.
-    const paraNota = Object.fromEntries(
-      teste.questions
-        .filter((pergunta) => pergunta.id in respostas)
-        .map((pergunta) => [pergunta.id, TEXT_QUESTION_TYPES.includes(pergunta.type as QuestionType) ? respostas[pergunta.id] : true]),
-    ) as Record<string, AnswerValue>;
-    const feedback = scoreFeedback(paraNota, dto.bugsReported);
-    // "Feedback completo": toda pergunta do formulário respondida — e, com build, o tempo do teste jogado.
-    const completo = teste.questions.every((pergunta) => pergunta.id in respostas) && (!jogo || jogo.outcome === 'COMPLETE');
-    const [regrasXp, bonus, regrasTier] = await Promise.all([
-      this.settings.get('xpRules', DEFAULT_XP_RULES),
-      this.settings.get('rewardBonuses', DEFAULT_REWARD_BONUSES),
-      this.settings.get('tierRules', DEFAULT_TIER_RULES),
-    ]);
-    const xp = xpFor(regrasXp, completo, dto.bugsReported);
-    const credito = rewardFor(teste.rewardPerSessionCents, bonus, completo, dto.bugsReported);
-    const recompensa = credito.totalCents;
-    const maiorTexto = Math.max(0, ...Object.values(paraNota).map((v) => (typeof v === 'string' ? v.trim().length : 0)));
+    const { feedback, xp, credito, recompensa, maiorTexto, regrasTier } = await this.rewards.evaluate({
+      perguntas: teste.questions,
+      respostas,
+      bugsReported: dto.bugsReported,
+      rewardPerSessionCents: teste.rewardPerSessionCents,
+      jogo,
+    });
 
     let resultado: SessionResult;
     let sessionId: string;
     try {
       ({ resultado, sessionId } = await this.prisma.$transaction(async (tx) => {
         const perfil = await tx.playerProfile.findUniqueOrThrow({ where: { userId: user.id } });
-        const bruto = perfil.xp + xp.total;
-        const subiu = bruto >= perfil.xpToNextLevel;
-        const newLevel = subiu ? perfil.level + 1 : perfil.level;
-        const newXp = subiu ? bruto - perfil.xpToNextLevel : bruto;
-        const proximoNivel = subiu ? Math.round(perfil.xpToNextLevel * 1.2) : perfil.xpToNextLevel;
-        const anteriores = perfil.completedSessions;
-        const novaNota = round((perfil.rating * anteriores + feedback.total) / (anteriores + 1));
+        const { newXp, newLevel, leveledUp: subiu, proximoNivel, novaNota } = advanceProgress(perfil, xp.total, feedback.total);
 
         await tx.playerProfile.update({
           where: { userId: user.id },
@@ -234,59 +219,26 @@ export class ParticipationService {
           });
         }
 
-        // Sem limite de quantidade, cada sessão sai do saldo do estúdio; sem saldo, o teste pausa.
-        if (teste.untilDisabled) {
-          const estudio = await tx.studio.update({
-            where: { id: teste.game.studioId },
-            data: { balanceCents: { decrement: teste.pricePerTestCents } },
-          });
-          if (estudio.balanceCents < teste.pricePerTestCents) {
-            await tx.playtest.update({ where: { id: teste.id }, data: { status: 'PAUSED' } });
-          }
-        }
+        await this.chargeStudioSession(tx, teste);
 
         const conquistas = await this.achievements.unlockAfterSession(tx, user.id, teste.game.id, {
           longestText: maiorTexto,
           developmentStage: teste.game.developmentStage,
         });
-        const agora = new Date().toISOString();
-
-        const resultado: SessionResult = {
+        const { resultado, outcome } = buildSessionResult({
           participationId: participacao.id,
-          xpEarned: xp.total,
+          game: teste.game,
+          perfilLevel: perfil.level,
           newXp,
           newLevel,
           leveledUp: subiu,
-          rewardCents: recompensa,
-          rewardStatus: 'PENDING',
-          unlockedAchievements: conquistas.global.map((c) => ({
-            id: c.id,
-            name: c.name,
-            description: c.description,
-            icon: c.icon,
-            xp: c.xp,
-            unlockedAt: agora,
-          })),
-          feedbackQuality: feedback.total,
-        };
-
-        const outcome: SessionOutcome = {
-          gameId: teste.game.id,
-          gameName: teste.game.name,
-          achievements: [
-            ...conquistas.game.map((c) => ({ id: c.id, name: c.title, description: c.description })),
-            ...conquistas.global.map((c) => ({ id: c.id, name: c.name, description: c.description })),
-          ],
-          feedbackQuality: { total: feedback.total, lines: feedback.lines },
-          level: {
-            from: perfil.level,
-            to: newLevel,
-            gainedXp: xp.total,
-            progress: round(clamp(ratio(newXp, proximoNivel), 0, 1), 2),
-            lines: xp.lines,
-          },
-          reward: { totalCents: recompensa, lines: credito.lines },
-        };
+          proximoNivel,
+          xp,
+          credito,
+          recompensa,
+          feedback,
+          conquistas,
+        });
 
         const sessao = await tx.session.create({
           data: {
@@ -297,8 +249,8 @@ export class ParticipationService {
             overallRating: ratingFrom(teste.questions, respostas),
             formSeconds: dto.formSeconds,
             answers: respostas as Prisma.InputJsonValue,
-            outcome: outcome as unknown as Prisma.InputJsonValue,
-            result: resultado as unknown as Prisma.InputJsonValue,
+            outcome: toJson(outcome),
+            result: toJson(resultado),
           },
         });
 
@@ -336,7 +288,7 @@ export class ParticipationService {
       // Dois envios ao mesmo tempo: o segundo cai na chave única e recebe o do primeiro.
       if (erro instanceof Prisma.PrismaClientKnownRequestError && erro.code === 'P2002') {
         const sessao = await this.prisma.session.findUnique({ where: { participationId: participacao.id } });
-        if (sessao) return sessao.result as unknown as SessionResult;
+        if (sessao) return jsonObject<SessionResult>(sessao.result, 'Session.result');
       }
       throw erro;
     }
@@ -344,6 +296,25 @@ export class ParticipationService {
     // A análise roda depois do commit e não atrasa a resposta.
     void this.analysis.analyzeSession(sessionId).catch((erro) => this.logger.error(erro));
     return resultado;
+  }
+
+  /**
+   * Sem limite de quantidade ("até desativar"), cada sessão sai do saldo do estúdio; sem saldo, o teste pausa.
+   * Débito condicional e atômico: vários envios em paralelo não levam o saldo do estúdio abaixo de zero.
+   */
+  private async chargeStudioSession(
+    tx: Prisma.TransactionClient,
+    teste: { id: string; untilDisabled: boolean; pricePerTestCents: number; game: { studioId: string } },
+  ): Promise<void> {
+    if (!teste.untilDisabled) return;
+    const { count } = await tx.studio.updateMany({
+      where: { id: teste.game.studioId, balanceCents: { gte: teste.pricePerTestCents } },
+      data: { balanceCents: { decrement: teste.pricePerTestCents } },
+    });
+    const estudio = await tx.studio.findUniqueOrThrow({ where: { id: teste.game.studioId }, select: { balanceCents: true } });
+    if (count === 0 || estudio.balanceCents < teste.pricePerTestCents) {
+      await tx.playtest.update({ where: { id: teste.id }, data: { status: 'PAUSED' } });
+    }
   }
 
   /**
@@ -362,7 +333,8 @@ export class ParticipationService {
       throw new UnprocessableEntityException({ message: 'A duração informada passa do tempo da sessão.', code: ErrorCode.TELEMETRY_REJECTED });
     }
     if (dto.bugsReported > 0) {
-      const registrados = await this.prisma.sessionEvent.count({ where: { participationId, type: 'BUG' } });
+      // Bug repetido com o mesmo título conta uma vez só: 20 eventos iguais não viram 20 bugs.
+      const registrados = (await this.prisma.sessionEvent.findMany({ where: { participationId, type: 'BUG' }, distinct: ['label'], select: { id: true } })).length;
       if (dto.bugsReported > registrados) {
         throw new UnprocessableEntityException({ message: 'Há mais bugs informados do que registrados na sessão.', code: ErrorCode.TELEMETRY_REJECTED });
       }
@@ -405,7 +377,7 @@ export class ParticipationService {
 
   /**
    * "Envio de arquivo": o app manda a imagem em data URL; ela vira arquivo em
-   * `public/respostas/<participação>/` e a resposta guarda a URL.
+   * `private/respostas/<participação>/` e a resposta guarda a URL.
    */
   private async storeFiles(
     participationId: string,
@@ -416,57 +388,12 @@ export class ParticipationService {
     for (const pergunta of perguntas) {
       const valor = gravadas[pergunta.id];
       if (pergunta.type !== 'FILE_UPLOAD' || typeof valor !== 'string' || !valor.startsWith('data:')) continue;
-      // O sufixo aleatório (em `storeDataUrl`) faz da URL um endereço impossível de adivinhar.
-      const key = await this.storage.storeDataUrl(valor, `respostas/${participationId}/${pergunta.id}`, 'public');
-      gravadas[pergunta.id] = this.storage.publicUrl(key);
+      // Arquivo privado: o estúdio o abre por um link temporário (`AnswerFilesService`), não por URL pública.
+      const key = await this.storage.storeDataUrl(valor, `respostas/${participationId}/${pergunta.id}`, 'private');
+      gravadas[pergunta.id] = this.answerFiles.reference(key);
     }
     return gravadas;
   }
-}
-
-/**
- * Só ficam as respostas de perguntas do teste; obrigatória em branco recusa o
- * envio, com o erro no campo (Tela 07 RN-04, Tela 18 RN-01).
- */
-function requiredAnswers(perguntas: TestQuestion[], respostas: Record<string, AnswerValue>): Record<string, AnswerValue> {
-  const limpas: Record<string, AnswerValue> = {};
-  const faltando: Record<string, string> = {};
-
-  for (const pergunta of perguntas) {
-    const valor = respostas[pergunta.id];
-    const vazia =
-      valor === undefined ||
-      valor === null ||
-      (typeof valor === 'string' && !valor.trim()) ||
-      (Array.isArray(valor) && valor.length === 0);
-    if (vazia) {
-      if (pergunta.required) faltando[`answers.${pergunta.id}`] = 'Resposta obrigatória.';
-      continue;
-    }
-    limpas[pergunta.id] = valor;
-  }
-
-  if (Object.keys(faltando).length) {
-    throw new BadRequestException({
-      message: 'Responda as perguntas obrigatórias.',
-      code: ErrorCode.REQUIRED_ANSWERS,
-      fields: faltando,
-    });
-  }
-  return limpas;
-}
-
-/** A primeira pergunta de escala, levada para 0 a 5 — vira a nota da sessão. */
-function ratingFrom(perguntas: TestQuestion[], respostas: Record<string, AnswerValue>): number | null {
-  for (const pergunta of perguntas) {
-    if (pergunta.type !== 'LINEAR_SCALE' && pergunta.type !== 'RATING') continue;
-    const valor = Number(respostas[pergunta.id]);
-    if (!Number.isFinite(valor)) continue;
-    const min = pergunta.scaleMin ?? 1;
-    const max = pergunta.scaleMax ?? 5;
-    return round(clamp(ratio(valor - min, max - min), 0, 1) * 5);
-  }
-  return null;
 }
 
 function semVagas() {

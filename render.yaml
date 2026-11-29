@@ -1,0 +1,49 @@
+# Render (plano gratuito): API a partir do Dockerfile. Banco e arquivos ficam no Supabase.
+# Os valores marcados `sync: false` você preenche no painel do Render (nunca no arquivo).
+services:
+  - type: web
+    name: orbitplay-api
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: DEPLOY_ENV
+        value: staging
+      - key: ALLOW_SANDBOX_PAYMENTS
+        value: "true"
+      - key: ALLOW_NULL_ORIGIN
+        value: "true"
+      - key: CORS_ORIGINS
+        value: "null"
+      - key: EMAIL_VERIFICATION
+        value: "true"
+      - key: BUILD_MAX_SIZE_MB
+        value: "50"
+      - key: STORAGE_DRIVER
+        value: s3
+      - key: S3_REGION
+        value: us-east-1
+      - key: JWT_SECRET
+        generateValue: true
+      # Supabase > Connect > Session pooler (porta 5432), com ?sslmode=require
+      - key: DATABASE_URL
+        sync: false
+      # https://orbitplay-api.onrender.com (ou o endereço que o Render der) + /api
+      - key: PUBLIC_API_URL
+        sync: false
+      - key: APP_URL
+        sync: false
+      - key: S3_ENDPOINT
+        sync: false
+      - key: S3_BUCKET
+        sync: false
+      - key: S3_ACCESS_KEY_ID
+        sync: false
+      - key: S3_SECRET_ACCESS_KEY
+        sync: false
+      - key: S3_PUBLIC_URL
+        sync: false
+      - key: SMTP_URL
+        sync: false
+      - key: MAIL_FROM
+        sync: false

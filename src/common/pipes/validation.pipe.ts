@@ -10,6 +10,8 @@ import { ErrorCode } from '../constants/error-codes';
 export function createValidationPipe(): ValidationPipe {
   return new ValidationPipe({
     whitelist: true,
+    // Campo desconhecido é erro, não é ignorado em silêncio: o contrato com o cliente fica explícito.
+    forbidNonWhitelisted: true,
     transform: true,
     exceptionFactory: (errors) =>
       new BadRequestException({
@@ -24,7 +26,8 @@ export function createValidationPipe(): ValidationPipe {
 function flatten(errors: ValidationError[], prefix = ''): Record<string, string> {
   return errors.reduce<Record<string, string>>((fields, error) => {
     const path = prefix ? `${prefix}.${error.property}` : error.property;
-    const first = error.constraints && Object.values(error.constraints)[0];
+    // Campo fora do contrato (`forbidNonWhitelisted`): mensagem em português, como o resto.
+    const first = error.constraints?.whitelistValidation ? 'Campo não permitido.' : error.constraints && Object.values(error.constraints)[0];
     if (first) fields[path] = first;
     if (error.children?.length) Object.assign(fields, flatten(error.children, path));
     return fields;

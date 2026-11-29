@@ -6,6 +6,7 @@ import { Idempotent } from '../../common/idempotency/idempotent.decorator';
 import type { RequestUser } from '../../common/interfaces/jwt-payload.interface';
 import { setTotal } from '../../common/pagination/pagination';
 import type { AdminUserRow, AdminWithdrawalRow, AuditLogEntry, StudioSummary } from '../../contracts';
+import { AdminFinanceService } from './admin-finance.service';
 import { AdminService } from './admin.service';
 import {
   AuditQueryDto,
@@ -24,7 +25,10 @@ import {
 @Roles('OWNER', 'ADMIN')
 @Controller('admin')
 export class AdminController {
-  constructor(private readonly admin: AdminService) {}
+  constructor(
+    private readonly admin: AdminService,
+    private readonly finance: AdminFinanceService,
+  ) {}
 
   @Get('users')
   async listUsers(@Query() query: ListUsersQueryDto, @Res({ passthrough: true }) response: Response): Promise<AdminUserRow[]> {
@@ -69,12 +73,12 @@ export class AdminController {
 
   @Get('studios')
   listStudios(): Promise<StudioSummary[]> {
-    return this.admin.listStudios();
+    return this.finance.listStudios();
   }
 
   @Post('studios')
   createStudio(@CurrentUser() actor: RequestUser, @Body() dto: CreateStudioDto): Promise<StudioSummary> {
-    return this.admin.createStudio(actor, dto);
+    return this.finance.createStudio(actor, dto);
   }
 
   @Idempotent()
@@ -85,7 +89,7 @@ export class AdminController {
     @Param('id') id: string,
     @Body() dto: BalanceAdjustmentDto,
   ): Promise<{ balanceCents: number }> {
-    return this.admin.adjustStudioBalance(actor, id, dto);
+    return this.finance.adjustStudioBalance(actor, id, dto);
   }
 
   @Get('withdrawals')
@@ -93,7 +97,7 @@ export class AdminController {
     @Query() query: ListWithdrawalsQueryDto,
     @Res({ passthrough: true }) response: Response,
   ): Promise<AdminWithdrawalRow[]> {
-    const { items, total } = await this.admin.listWithdrawals(query);
+    const { items, total } = await this.finance.listWithdrawals(query);
     setTotal(response, total);
     return items;
   }
@@ -104,6 +108,6 @@ export class AdminController {
     @Param('id') id: string,
     @Body() dto: ProcessWithdrawalDto,
   ): Promise<AdminWithdrawalRow> {
-    return this.admin.processWithdrawal(actor, id, dto);
+    return this.finance.processWithdrawal(actor, id, dto);
   }
 }

@@ -1,4 +1,5 @@
 import { ForbiddenException, UnauthorizedException, UnprocessableEntityException } from '@nestjs/common';
+import { isProduction } from '../../config/env';
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { ErrorCode } from '../../common/constants/error-codes';
 import type { PaymentMethod, PaymentStatus } from '../../contracts';
@@ -86,7 +87,7 @@ export class SandboxGateway implements PaymentGateway {
     body: unknown,
     rawBody: Buffer | undefined,
   ): Promise<ChargeResult> {
-    if (process.env.NODE_ENV === 'production') {
+    if (isProduction()) {
       throw new ForbiddenException({ message: 'O gateway sandbox não aceita webhook em produção.' });
     }
     // Sem segredo configurado ou com assinatura errada, ninguém marca pedido como pago.

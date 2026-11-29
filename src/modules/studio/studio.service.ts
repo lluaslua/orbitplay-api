@@ -5,6 +5,7 @@ import { daysAgo } from '../../common/utils/dates';
 import { average, ratio, round, sum } from '../../common/utils/numbers';
 import type { PluginDetection, StudioDashboard } from '../../contracts';
 import { PrismaService } from '../../prisma/prisma.service';
+import { jsonList } from '../../common/json';
 
 const MESES = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
 
@@ -57,7 +58,7 @@ export class StudioService {
         .filter((t) => t.plugin && t.build)
         .map((t) =>
           [t.build!.pluginTriggers, t.build!.pluginHeatmaps]
-            .flatMap((lista) => lista as unknown as PluginDetection[])
+            .flatMap((lista) => jsonList<PluginDetection>(lista))
             .filter((item) => item.enabled).length,
         ),
     );

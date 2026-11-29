@@ -10,11 +10,24 @@ type Cliente = PrismaService | Prisma.TransactionClient;
  */
 @Injectable()
 export class SettingsService {
+  /** Valores mudam por decisão de produto, não por requisição: 30 s de cache poupam uma consulta por chamada. */
+  private static readonly TTL_MS = 30_000;
+  private readonly cache = new Map<string, { value: unknown; expiresAt: number }>();
+
   constructor(private readonly prisma: PrismaService) {}
 
-  async get<T>(key: string, fallback: T, client: Cliente = this.prisma): Promise<T> {
-    const setting = await client.setting.findUnique({ where: { key } });
-    const valor = setting?.value as unknown;
+  async get<T>(key: string, fallback: T, client?: Cliente): Promise<T> {
+    // Dentro de transação lê direto do banco: a leitura precisa ser coerente com ela.
+    let bruto: unknown;
+    const emCache = client ? undefined : this.cache.get(key);
+    if (emCache && emCache.expiresAt > Date.now()) {
+      bruto = emCache.value;
+    } else {
+      const setting = await (client ?? this.prisma).setting.findUnique({ where: { key } });
+      bruto = setting?.value as unknown;
+      if (!client) this.cache.set(key, { value: bruto, expiresAt: Date.now() + SettingsService.TTL_MS });
+    }
+    const valor = bruto;
     if (valor === null || valor === undefined) return fallback;
     if (Array.isArray(fallback) !== Array.isArray(valor) || typeof valor !== typeof fallback) return fallback;
     return valor as T;

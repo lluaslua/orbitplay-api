@@ -5,12 +5,17 @@ import { AppModule } from '../src/app.module';
 import { configureApp } from '../src/app.setup';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { WithdrawalSettlementService } from '../src/modules/wallet/withdrawal-settlement.service';
+import { HeatmapBuilder } from '../src/modules/reports/heatmap';
+import { hashPassword } from '../src/modules/users/password';
 
 /**
  * Fluxos de ponta a ponta contra o banco do .env, depois de `npm run db:seed`.
  * As contas vêm do seed; o que os testes escrevem, eles mesmos criam — dá para
  * rodar de novo sem refazer o seed.
  */
+/** Ordem estável das células para comparar duas respostas do mapa de calor. */
+const porCelula = (a: { x: number; y: number; z: number }, b: { x: number; y: number; z: number }) => a.x - b.x || a.y - b.y || a.z - b.z;
+
 describe('OrbitPlay API (e2e)', () => {
   let app: NestExpressApplication;
   const api = () => request(app.getHttpServer());
@@ -35,6 +40,7 @@ describe('OrbitPlay API (e2e)', () => {
     await app.init();
     // Os testes de credencial errada contam falhas na conta do seed; zera para a suíte ser repetível.
     await app.get(PrismaService).user.updateMany({ data: { failedLoginCount: 0, lockedUntil: null } });
+    await app.get(PrismaService).rateLimitWindow.deleteMany();
 
     [estudio, jogador, owner] = await Promise.all([
       login('studio@orbitplay.com', 'STUDIO'),
@@ -44,6 +50,13 @@ describe('OrbitPlay API (e2e)', () => {
   });
 
   afterAll(() => app.close());
+
+  describe('Saúde', () => {
+    it('responde sem login, para o health check da hospedagem', async () => {
+      const { body } = await api().get('/api/health').expect(200);
+      expect(body).toEqual({ status: 'ok' });
+    });
+  });
 
   describe('Login (Tela 01)', () => {
     it('recusa credencial inválida sem dizer se foi o e-mail ou a senha', async () => {
@@ -200,6 +213,29 @@ describe('OrbitPlay API (e2e)', () => {
           .expect(400);
         expect(body.code).toBe('REQUIRED_ANSWERS');
         expect(body.fields).toHaveProperty(['answers.q-e2e-1']);
+      });
+
+      it('recusa registrar mais bugs do que o teto da sessão', async () => {
+        const { body } = await api()
+          .post(`/api/player/participations/${participationId}/events`)
+          .set('Authorization', `Bearer ${jogador}`)
+          .send({ events: Array.from({ length: 21 }, (_, i) => ({ atSecond: 1, type: 'BUG', label: `Bug ${i}` })) })
+          .expect(422);
+        expect(body.code).toBe('TELEMETRY_REJECTED');
+      });
+
+      it('bug repetido com o mesmo título conta como um só no envio', async () => {
+        await api()
+          .post(`/api/player/participations/${participationId}/events`)
+          .set('Authorization', `Bearer ${jogador}`)
+          .send({ events: [1, 2, 3].map((atSecond) => ({ atSecond, type: 'BUG', label: 'Bug repetido' })) })
+          .expect(201);
+        const { body } = await api()
+          .post(`/api/player/tests/${testId}/submit`)
+          .set('Authorization', `Bearer ${jogador}`)
+          .send({ participationId, answers: { 'q-e2e-1': 'B' }, bugsReported: 2, durationSeconds: 30 })
+          .expect(422);
+        expect(body.code).toBe('TELEMETRY_REJECTED');
       });
 
       it('envia, e o segundo envio devolve o mesmo resultado', async () => {
@@ -455,6 +491,34 @@ describe('OrbitPlay API (e2e)', () => {
 
       // O token do plug-in não abre as rotas do jogador.
       await api().get('/api/player/dashboard').set('Authorization', `Bearer ${token.token}`).expect(401);
+    });
+
+    it('o mapa de calor agregado no banco é igual ao calculado em memória com os mesmos eventos', async () => {
+      const mapa = 'Fase_01_São Paulo';
+      for (const cell of [1, 5, 2.5]) {
+        const { body } = await api()
+          .get(`/api/reports/test-001/plugin/heatmaps/${encodeURIComponent(mapa)}/export?cell=${cell}`)
+          .set('Authorization', `Bearer ${estudio}`)
+          .expect(200);
+
+        const participacoes = await app.get(PrismaService).participation.findMany({
+          where: { playtestId: 'test-001', session: { isNot: null }, status: { not: 'REJECTED' } },
+          select: { events: { where: { type: { in: ['POSITION', 'DEATH'] }, label: mapa }, select: { type: true, payload: true } } },
+        });
+        const builder = new HeatmapBuilder(mapa, cell);
+        for (const p of participacoes) builder.add(p.events);
+        const esperado = builder.build(participacoes.filter((p) => p.events.length).length);
+
+        expect(body.totalSamples + body.totalDeaths).toBeGreaterThan(0);
+        expect({ ...body, cells: [...body.cells].sort(porCelula) }).toEqual({ ...esperado, cells: [...esperado.cells].sort(porCelula) });
+      }
+    });
+
+    it('mapa sem posição registrada responde 404', async () => {
+      await api()
+        .get(`/api/reports/test-001/plugin/heatmaps/${encodeURIComponent('Mapa_Que_Nao_Existe')}/export`)
+        .set('Authorization', `Bearer ${estudio}`)
+        .expect(404);
     });
 
     it('exporta o mapa de calor em .OBJ', async () => {
@@ -854,7 +918,21 @@ describe('OrbitPlay API (e2e)', () => {
       const grade = respostas.body.questions.find((q: { id: string }) => q.id === 'q-grade');
       expect(grade.options).toContainEqual({ label: 'Terra: Ótima', count: 1 });
       const print = respostas.body.questions.find((q: { id: string }) => q.id === 'q-print');
-      expect(print.texts[0].text).toContain(`/files/respostas/${participationId}/q-print-`);
+      // O print é privado: o estúdio recebe um link temporário, nunca um endereço público em /files.
+      const link: string = print.texts[0].text;
+      expect(link).toMatch(/\/sessions\/[^/]+\/answer-file\?token=/);
+      expect(link).not.toContain('/files/');
+      const caminho = link.slice(link.indexOf('/sessions/'));
+      const baixado = await api().get(`/api${caminho}`).buffer(true).expect(200);
+      expect(baixado.headers['content-type']).toContain('image/png');
+      await api().get(`/api${caminho.split('?')[0]}`).expect(401);
+      await api().get(`/api${caminho.split('?')[0]}?token=lixo`).expect(401);
+      // A referência interna nunca vaza no CSV do relatório.
+      const csv = await api().get(`/api/reports/${testId}/export?format=csv`).set('Authorization', `Bearer ${estudio}`).buffer(true).expect(200);
+      expect(csv.headers['content-type']).toContain('text/csv');
+      expect(csv.text.charCodeAt(0)).toBe(0xfeff);
+      expect(csv.text).toContain('(arquivo enviado)');
+      expect(csv.text).not.toContain('arquivo:respostas');
     });
 
     it('desistir devolve a vaga e não deixa recomeçar', async () => {
@@ -943,6 +1021,15 @@ describe('OrbitPlay API (e2e)', () => {
       expect(body.code).toBe('ADMIN');
     });
 
+    it('quem só tem "Criar/Editar usuário" não se coloca num grupo nem cria grupo com a própria conta', async () => {
+      await api().post('/api/studio/access/groups').set('Authorization', `Bearer ${hideo}`).send({ name: `Auto ${sufixo}`, memberIds: ['studio-hideo'] }).expect(403);
+
+      const criado = await api().post('/api/studio/access/groups').set('Authorization', `Bearer ${estudio}`).send({ name: `Fechado ${sufixo}`, memberIds: [] }).expect(201);
+      const id = criado.body.id;
+      await api().patch(`/api/studio/access/groups/${id}`).set('Authorization', `Bearer ${hideo}`).send({ memberIds: ['studio-hideo'] }).expect(403);
+      await api().delete(`/api/studio/access/groups/${id}`).set('Authorization', `Bearer ${estudio}`).expect(200);
+    });
+
     it('cria, preenche, renomeia e exclui grupo', async () => {
       const criado = await api().post('/api/studio/access/groups').set('Authorization', `Bearer ${estudio}`).send({ name: `Grupo ${sufixo}`, memberIds: [] }).expect(201);
       expect(criado.body).toMatchObject({ status: 'INACTIVE', members: [] });
@@ -967,6 +1054,21 @@ describe('OrbitPlay API (e2e)', () => {
     it('lista para o Owner', async () => {
       const { body } = await api().get('/api/admin/users?search=orbitplay').set('Authorization', `Bearer ${owner}`).expect(200);
       expect(body.length).toBeGreaterThan(0);
+    });
+
+    it('um Admin altera a si mesmo, mas não outro Admin (só o Owner)', async () => {
+      const prisma = app.get(PrismaService);
+      const passwordHash = await hashPassword('123456');
+      const criar = (nome: string) =>
+        prisma.user.create({ data: { name: nome, email: `${nome}-${Date.now()}@teste.orbitplay.com`, passwordHash, role: 'ADMIN' } });
+      const [a, b] = await Promise.all([criar('adm-a'), criar('adm-b')]);
+      const tokenA = await login(a.email, 'STUDIO');
+      await api().patch(`/api/admin/users/${a.id}`).set('Authorization', `Bearer ${tokenA}`).send({ name: 'Admin A' }).expect(200);
+      const r = await api().patch(`/api/admin/users/${b.id}`).set('Authorization', `Bearer ${tokenA}`).send({ name: 'Tomada' }).expect(403);
+      expect(r.body.code).toBe('ROLE_NOT_ALLOWED');
+      await api().post(`/api/admin/users/${b.id}/password-reset`).set('Authorization', `Bearer ${tokenA}`).expect(403);
+      // O Owner continua podendo.
+      await api().patch(`/api/admin/users/${b.id}`).set('Authorization', `Bearer ${owner}`).send({ name: 'Admin B' }).expect(200);
     });
 
     it('não deixa a plataforma sem Owner', async () => {
@@ -1016,6 +1118,11 @@ describe('OrbitPlay API (e2e)', () => {
       expect(antes.dailyLimitCents).toBe(100_000);
       const { body } = await sacar({ amountCents: 5000, pixKey: pixValido }).expect(201);
       expect(body).toMatchObject({ amountCents: 5000, status: 'REQUESTED', pixKey: '•••8909' });
+
+      // No banco a chave fica cifrada: o CPF não aparece em claro.
+      const gravado = await prisma().withdrawal.findUniqueOrThrow({ where: { id: body.id } });
+      expect(gravado.pixKey.startsWith('enc:v1:')).toBe(true);
+      expect(gravado.pixKey).not.toContain('12345678909');
 
       const depois = await carteira();
       expect(depois.balanceCents).toBe(antes.balanceCents - 5000);

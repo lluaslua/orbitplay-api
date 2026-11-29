@@ -39,7 +39,17 @@ export class SessionsController {
   @Public()
   @Get(':id/video')
   async video(@Param('id') id: string, @Query('token') token: string | undefined, @Res() response: Response): Promise<void> {
+    // O link carrega o token na URL: sem cache em proxy ou disco (o `Referrer-Policy: no-referrer` já é global).
+    response.setHeader('Cache-Control', 'private, no-store');
     response.sendFile(await this.sessions.videoPath(id, token));
+  }
+
+  /** Arquivo enviado como resposta; só abre com o link temporário que a sessão devolve. */
+  @Public()
+  @Get(':id/answer-file')
+  async answerFile(@Param('id') id: string, @Query('token') token: string | undefined, @Res() response: Response): Promise<void> {
+    response.setHeader('Cache-Control', 'private, no-store');
+    response.sendFile(await this.sessions.answerFilePath(id, token));
   }
 
   @RequireStudioPermission('EDIT')

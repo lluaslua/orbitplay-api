@@ -10,6 +10,12 @@ export const MAX_SESSION_SECONDS = 24 * 3600;
 /** Tamanho máximo do JSON `payload` de um evento, em caracteres. */
 export const MAX_EVENT_PAYLOAD_CHARS = 2000;
 
+/**
+ * Teto de bugs por participação. O tester registra BUG pelo próprio app e o
+ * bônus de bug sai desse número: sem teto, 500 eventos falsos pagariam 500 bugs.
+ */
+export const MAX_BUGS_PER_PARTICIPATION = 20;
+
 export function rejected(message: string) {
   return new UnprocessableEntityException({ message, code: ErrorCode.TELEMETRY_REJECTED });
 }

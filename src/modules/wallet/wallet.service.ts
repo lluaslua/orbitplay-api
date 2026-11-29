@@ -8,6 +8,7 @@ import type { Wallet, WithdrawalInfo } from '../../contracts';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import type { WithdrawalDto } from './dto/withdrawal.dto';
+import { decryptPixKey, encryptPixKey } from './pix-crypto';
 import { normalizePixKey } from './pix-key';
 
 /**
@@ -74,7 +75,7 @@ export class WalletService {
       }
 
       await tx.playerProfile.update({ where: { userId: user.id }, data: { balanceCents: { decrement: amountCents } } });
-      const criado = await tx.withdrawal.create({ data: { playerId: user.id, amountCents, pixKey: normalizePixKey(pixKey) } });
+      const criado = await tx.withdrawal.create({ data: { playerId: user.id, amountCents, pixKey: encryptPixKey(normalizePixKey(pixKey)) } });
       await tx.ledgerEntry.create({
         data: {
           playerId: user.id,
@@ -115,11 +116,12 @@ function bloqueado(mensagem: string) {
 
 /** A chave Pix nunca volta inteira. */
 export function toWithdrawalInfo(saque: Withdrawal): WithdrawalInfo {
+  const chave = decryptPixKey(saque.pixKey);
   return {
     id: saque.id,
     amountCents: saque.amountCents,
     status: saque.status,
-    pixKey: saque.pixKey.length <= 4 ? '••••' : `•••${saque.pixKey.slice(-4)}`,
+    pixKey: chave.length <= 4 ? '••••' : `•••${chave.slice(-4)}`,
     note: saque.note,
     createdAt: saque.createdAt.toISOString(),
     processedAt: saque.processedAt?.toISOString() ?? null,

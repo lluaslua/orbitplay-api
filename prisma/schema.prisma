@@ -163,6 +163,7 @@ model User {
   messages         ChatMessage[]
   reactions        MessageReaction[]
   resetTokens      PasswordResetToken[]
+  emailVerification EmailVerification?
   achievements     PlayerAchievement[]
   gameAchievements PlayerGameAchievement[]
   ledger           LedgerEntry[]
@@ -546,6 +547,8 @@ model Session {
 
   insights      Insight[]
   retestInvites RetestInvite[]
+
+  @@index([submittedAt])
 }
 
 /// "Solicitar novo teste" (Figma `329:9178`): o estúdio chama o mesmo tester para outro teste do jogo.
@@ -574,9 +577,12 @@ model SessionEvent {
   label           String
   detail          String?
   payload         Json?
+  /// APP (registrado pelo tester), PLUGIN (telemetria do jogo) ou SYSTEM (gerado pela API).
+  source          String        @default("APP")
   createdAt       DateTime      @default(now())
 
   @@index([participationId])
+  @@index([participationId, type, label])
 }
 
 model Insight {
@@ -820,6 +826,26 @@ model IdempotencyRecord {
   createdAt  DateTime @default(now())
 
   @@id([userId, key])
+}
+
+/// Código de 6 dígitos que confirma o e-mail do cadastro. Um por conta: reemitir não devolve as tentativas já gastas.
+model EmailVerification {
+  userId      String   @id
+  codeHash    String
+  expiresAt   DateTime
+  attempts    Int      @default(0)
+  issuedCount Int      @default(1)
+  windowStart DateTime @default(now())
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+/// Janela do rate limit das rotas sensíveis (login, cadastro, recuperação), compartilhada entre as instâncias da API.
+model RateLimitWindow {
+  key     String   @id
+  count   Int
+  resetAt DateTime
+
+  @@index([resetAt])
 }
 
 /// Tokens de acesso encerrados antes de vencer (logout). A guarda recusa o `jti` listado.

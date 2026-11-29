@@ -2,6 +2,7 @@ import {
   HttpException,
   HttpStatus,
   Injectable,
+  Logger,
   SetMetadata,
   type CanActivate,
   type ExecutionContext,
@@ -12,6 +13,7 @@ import type { Request, Response } from 'express';
 import { createHash } from 'node:crypto';
 import { ErrorCode } from '../constants/error-codes';
 import type { AuthenticatedRequest } from '../interfaces/jwt-payload.interface';
+import { PrismaService } from '../../prisma/prisma.service';
 import { SecurityLogService } from './security-log.service';
 
 export const RATE_LIMIT_KEY = 'rateLimit';
@@ -33,21 +35,66 @@ interface Janela {
 }
 
 /**
- * Contadores em memória do processo. Com mais de uma instância da API, cada
- * uma conta sozinha: em produção escalada, troque por um store compartilhado (Redis).
+ * Contadores do rate limit. O limite global por IP (`g:`) fica em memória do processo:
+ * é só o freio de inundação e cada instância pode contá-lo sozinha. Os demais (login,
+ * cadastro, recuperação de senha e o bloqueio por e-mail) vão para o Postgres, então
+ * valem entre várias instâncias e sobrevivem a um restart (auditoria B-06).
+ * A coluna é `timestamp` em UTC, por isso o `AT TIME ZONE 'UTC'` nas contas. Se o banco falhar, o contador cai para a memória: a API não deixa de atender.
  */
 @Injectable()
 export class RateLimitStore {
+  private readonly logger = new Logger(RateLimitStore.name);
   private readonly janelas = new Map<string, Janela>();
   private readonly limpeza: NodeJS.Timeout;
 
-  constructor() {
+  constructor(private readonly prisma: PrismaService) {
     this.limpeza = setInterval(() => this.varrer(), 60_000);
     this.limpeza.unref();
   }
 
   /** Conta uma requisição; devolve se passou do limite e os segundos até liberar. */
-  hit(key: string, limit: number, windowMs: number): { exceeded: boolean; retryAfter: number } {
+  async hit(key: string, limit: number, windowMs: number): Promise<{ exceeded: boolean; retryAfter: number }> {
+    if (!key.startsWith('g:')) {
+      try {
+        const [linha] = await this.prisma.$queryRaw<{ count: number; retry: number }[]>`
+          INSERT INTO "RateLimitWindow" ("key", "count", "resetAt")
+          VALUES (${key}, 1, (NOW() AT TIME ZONE 'UTC') + (${windowMs}::double precision * INTERVAL '1 millisecond'))
+          ON CONFLICT ("key") DO UPDATE SET
+            "count" = CASE WHEN "RateLimitWindow"."resetAt" <= (NOW() AT TIME ZONE 'UTC') THEN 1 ELSE "RateLimitWindow"."count" + 1 END,
+            "resetAt" = CASE WHEN "RateLimitWindow"."resetAt" <= (NOW() AT TIME ZONE 'UTC')
+              THEN (NOW() AT TIME ZONE 'UTC') + (${windowMs}::double precision * INTERVAL '1 millisecond') ELSE "RateLimitWindow"."resetAt" END
+          RETURNING "count", EXTRACT(EPOCH FROM ("resetAt" - (NOW() AT TIME ZONE 'UTC')))::double precision AS "retry"`;
+        return { exceeded: linha.count > limit, retryAfter: Math.max(1, Math.ceil(linha.retry)) };
+      } catch (erro) {
+        this.logger.warn(`Rate limit no banco indisponível, usando a memória: ${(erro as Error).message}`);
+      }
+    }
+    return this.hitEmMemoria(key, limit, windowMs);
+  }
+
+  /** Limite da janela já estourado, sem contar mais uma. */
+  async isBlocked(key: string, limit: number): Promise<{ blocked: boolean; retryAfter: number }> {
+    if (!key.startsWith('g:')) {
+      try {
+        const [linha] = await this.prisma.$queryRaw<{ count: number; retry: number }[]>`
+          SELECT "count", EXTRACT(EPOCH FROM ("resetAt" - (NOW() AT TIME ZONE 'UTC')))::double precision AS "retry"
+          FROM "RateLimitWindow" WHERE "key" = ${key} AND "resetAt" > (NOW() AT TIME ZONE 'UTC')`;
+        if (!linha) return { blocked: false, retryAfter: 0 };
+        return { blocked: linha.count >= limit, retryAfter: Math.ceil(linha.retry) };
+      } catch (erro) {
+        this.logger.warn(`Rate limit no banco indisponível, usando a memória: ${(erro as Error).message}`);
+      }
+    }
+    return this.isBlockedEmMemoria(key, limit);
+  }
+
+  async clear(key: string): Promise<void> {
+    this.janelas.delete(key);
+    if (key.startsWith('g:')) return;
+    await this.prisma.rateLimitWindow.deleteMany({ where: { key } }).catch(() => undefined);
+  }
+
+  private hitEmMemoria(key: string, limit: number, windowMs: number): { exceeded: boolean; retryAfter: number } {
     const agora = Date.now();
     let janela = this.janelas.get(key);
     if (!janela || janela.resetAt <= agora) {
@@ -58,15 +105,10 @@ export class RateLimitStore {
     return { exceeded: janela.count > limit, retryAfter: Math.max(1, Math.ceil((janela.resetAt - agora) / 1000)) };
   }
 
-  /** Limite da janela já estourado, sem contar mais uma. */
-  isBlocked(key: string, limit: number): { blocked: boolean; retryAfter: number } {
+  private isBlockedEmMemoria(key: string, limit: number): { blocked: boolean; retryAfter: number } {
     const janela = this.janelas.get(key);
     if (!janela || janela.resetAt <= Date.now()) return { blocked: false, retryAfter: 0 };
     return { blocked: janela.count >= limit, retryAfter: Math.ceil((janela.resetAt - Date.now()) / 1000) };
-  }
-
-  clear(key: string): void {
-    this.janelas.delete(key);
   }
 
   private varrer(): void {
@@ -96,7 +138,7 @@ abstract class BaseRateLimitGuard implements CanActivate {
 
   protected abstract applies(options: RateLimitOptions | undefined): boolean;
 
-  canActivate(context: ExecutionContext): boolean {
+  async canActivate(context: ExecutionContext): Promise<boolean> {
     if (this.config.get<boolean>('rateLimit.disabled')) return true;
     const alvos = [context.getHandler(), context.getClass()];
     const options = this.reflector.getAllAndOverride<RateLimitOptions | undefined>(RATE_LIMIT_KEY, alvos);
@@ -105,7 +147,7 @@ abstract class BaseRateLimitGuard implements CanActivate {
     const request = context.switchToHttp().getRequest<AuthenticatedRequest>();
     const rota = `${context.getClass().name}.${context.getHandler().name}`;
     const { limit, windowMs, key } = this.resolve(options, request, rota);
-    const { exceeded, retryAfter } = this.store.hit(key, limit, windowMs);
+    const { exceeded, retryAfter } = await this.store.hit(key, limit, windowMs);
     if (!exceeded) return true;
 
     context.switchToHttp().getResponse<Response>().setHeader('Retry-After', String(retryAfter));

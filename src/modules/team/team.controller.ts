@@ -14,13 +14,18 @@ import {
   UpdateGroupDto,
   UpdateMemberDto,
 } from './dto/team.dto';
+import { TeamAccessService } from './team-access.service';
+import { TeamGroupsService } from './team-groups.service';
 import { TeamService } from './team.service';
 
 /** Membros e grupos do estúdio. Ler é de qualquer membro; mudar a equipe é de quem tem MANAGE. */
 @Roles('STUDIO')
 @Controller('studio')
 export class TeamController {
-  constructor(private readonly team: TeamService) {}
+  constructor(
+    private readonly team: TeamService,
+    private readonly groups: TeamGroupsService,
+  ) {}
 
   /** Grupos e membros resumidos para o passo Permissões do Novo jogo. */
   @Get('team')
@@ -54,31 +59,31 @@ export class TeamController {
 
   @Get('groups')
   listGroups(@CurrentUser() user: RequestUser): Promise<StudioGroup[]> {
-    return this.team.listGroups(user);
+    return this.groups.listGroups(user);
   }
 
   @RequireStudioPermission('MANAGE')
   @Post('groups')
   createGroup(@CurrentUser() user: RequestUser, @Body() dto: GroupDto): Promise<StudioGroup> {
-    return this.team.createGroup(user, dto);
+    return this.groups.createGroup(user, dto);
   }
 
   @RequireStudioPermission('MANAGE')
   @Patch('groups/:id')
   updateGroup(@CurrentUser() user: RequestUser, @Param('id') id: string, @Body() dto: UpdateGroupDto): Promise<StudioGroup> {
-    return this.team.updateGroup(user, id, dto);
+    return this.groups.updateGroup(user, id, dto);
   }
 
   @RequireStudioPermission('MANAGE')
   @Put('groups/:id/members')
   setGroupMembers(@CurrentUser() user: RequestUser, @Param('id') id: string, @Body() dto: GroupMembersDto): Promise<StudioGroup> {
-    return this.team.setGroupMembers(user, id, dto.memberIds);
+    return this.groups.setGroupMembers(user, id, dto.memberIds);
   }
 
   @RequireStudioPermission('MANAGE')
   @Delete('groups/:id')
   removeGroup(@CurrentUser() user: RequestUser, @Param('id') id: string): Promise<{ deleted: true }> {
-    return this.team.removeGroup(user, id);
+    return this.groups.removeGroup(user, id);
   }
 }
 
@@ -86,17 +91,17 @@ export class TeamController {
 @Roles('STUDIO')
 @Controller('games/:gameId/access')
 export class GameAccessController {
-  constructor(private readonly team: TeamService) {}
+  constructor(private readonly access: TeamAccessService) {}
 
   @Get()
   list(@CurrentUser() user: RequestUser, @Param('gameId') gameId: string): Promise<GameAccessEntry[]> {
-    return this.team.getGameAccess(user, gameId);
+    return this.access.getGameAccess(user, gameId);
   }
 
   /** Troca a tabela inteira. Quem pode: MANAGE_ACCESS no jogo. */
   @RequireStudioPermission('EDIT')
   @Put()
   replace(@CurrentUser() user: RequestUser, @Param('gameId') gameId: string, @Body() dto: GameAccessDto): Promise<GameAccessEntry[]> {
-    return this.team.setGameAccess(user, gameId, dto);
+    return this.access.setGameAccess(user, gameId, dto);
   }
 }

@@ -1,35 +1,17 @@
-import {
-  BadRequestException,
-  ConflictException,
-  ForbiddenException,
-  Injectable,
-  NotFoundException,
-  UnprocessableEntityException,
-} from '@nestjs/common';
+import { ConflictException, ForbiddenException, Injectable, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
 import type { Prisma, UserRole } from '@prisma/client';
 import { ErrorCode } from '../../common/constants/error-codes';
 import type { RequestUser } from '../../common/interfaces/jwt-payload.interface';
 import { pageArgs } from '../../common/pagination/pagination';
-import { formatBRL } from '../../common/utils/money';
-import type { AdminUserRow, AdminWithdrawalRow, AuditLogEntry, StudioSummary } from '../../contracts';
+import type { AdminUserRow, AuditLogEntry } from '../../contracts';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { AuthService } from '../auth/auth.service';
-import { markRewardsPaid } from '../wallet/payout';
 import { NotificationsService } from '../notifications/notifications.service';
 import { UNUSABLE_PASSWORD_HASH } from '../users/password';
+import { studioOrFail } from './admin.helpers';
 import { normalizeEmail } from '../users/users.service';
-import { toWithdrawalInfo } from '../wallet/wallet.service';
-import type {
-  AuditQueryDto,
-  BalanceAdjustmentDto,
-  CreateStudioDto,
-  CreateUserDto,
-  ListUsersQueryDto,
-  ListWithdrawalsQueryDto,
-  ProcessWithdrawalDto,
-  UpdateUserDto,
-} from './dto/admin.dto';
+import type { AuditQueryDto, CreateUserDto, ListUsersQueryDto, UpdateUserDto } from './dto/admin.dto';
 
 const comEstudio = { studio: { select: { id: true, name: true } } } satisfies Prisma.UserInclude;
 type UserRow = Prisma.UserGetPayload<{ include: typeof comEstudio }>;
@@ -73,7 +55,7 @@ export class AdminService {
     this.assertMayGrant(actor, dto.role);
     const email = normalizeEmail(dto.email);
     await this.assertEmailFree(email);
-    if (dto.role === 'STUDIO') await this.studioOf(dto.studioId);
+    if (dto.role === 'STUDIO') await studioOrFail(this.prisma, dto.studioId);
 
     const user = await this.prisma.$transaction(async (tx) => {
       const criado = await tx.user.create({
@@ -105,12 +87,18 @@ export class AdminService {
     this.assertMayManage(actor, alvo);
 
     const email = dto.email ? normalizeEmail(dto.email) : undefined;
-    if (email && email !== alvo.email) await this.assertEmailFree(email);
+    if (email && email !== alvo.email) {
+      // Trocar o e-mail e pedir "redefinir senha" é tomar a conta: o Admin não faz isso com outro Admin.
+      if (actor.role === 'ADMIN' && alvo.role === 'ADMIN' && alvo.id !== actor.id) {
+        throw new ForbiddenException({ message: 'Só um Owner altera o e-mail de outro administrador.', code: ErrorCode.ROLE_NOT_ALLOWED });
+      }
+      await this.assertEmailFree(email);
+    }
     const mexeNoEstudio = dto.studioId !== undefined || dto.studioPermission !== undefined;
     if (mexeNoEstudio && alvo.role !== 'STUDIO') {
       throw new UnprocessableEntityException({ message: 'Só contas de estúdio pertencem a uma organização.' });
     }
-    if (dto.studioId) await this.studioOf(dto.studioId);
+    if (dto.studioId) await studioOrFail(this.prisma, dto.studioId);
     if (alvo.role === 'STUDIO' && dto.studioId === null) {
       throw new UnprocessableEntityException({ message: 'Conta de estúdio precisa de uma organização.' });
     }
@@ -121,8 +109,14 @@ export class AdminService {
       studioId: dto.studioId ?? undefined,
       studioPermission: dto.studioPermission ?? undefined,
     };
+    // E-mail novo derruba as sessões abertas da conta.
+    const trocouEmail = !!email && email !== alvo.email;
     const user = await this.prisma.$transaction(async (tx) => {
-      const atualizado = await tx.user.update({ where: { id }, data: mudancas, include: comEstudio });
+      const atualizado = await tx.user.update({
+        where: { id },
+        data: { ...mudancas, ...(trocouEmail ? { sessionsValidAfter: new Date() } : {}) },
+        include: comEstudio,
+      });
       await this.audit.record({ actorId: actor.id, action: 'user.update', targetType: 'user', targetId: id, data: mudancas }, tx);
       return atualizado;
     });
@@ -224,122 +218,10 @@ export class AdminService {
     };
   }
 
-  async listStudios(): Promise<StudioSummary[]> {
-    const estudios = await this.prisma.studio.findMany({
-      include: { _count: { select: { members: true, games: true } } },
-      orderBy: { name: 'asc' },
-    });
-    return estudios.map(toStudio);
-  }
-
-  async createStudio(actor: RequestUser, dto: CreateStudioDto): Promise<StudioSummary> {
-    const estudio = await this.prisma.$transaction(async (tx) => {
-      const criado = await tx.studio.create({
-        data: { name: dto.name.trim(), cnpj: dto.cnpj, website: dto.website },
-        include: { _count: { select: { members: true, games: true } } },
-      });
-      await this.audit.record({ actorId: actor.id, action: 'studio.create', targetType: 'studio', targetId: criado.id }, tx);
-      return criado;
-    });
-    return toStudio(estudio);
-  }
-
-  /** Saldo que banca os testes "até desativar". Nunca fica negativo. */
-  async adjustStudioBalance(actor: RequestUser, studioId: string, dto: BalanceAdjustmentDto): Promise<{ balanceCents: number }> {
-    await this.studioOf(studioId);
-    return this.prisma.$transaction(async (tx) => {
-      const { count } = await tx.studio.updateMany({
-        where: { id: studioId, ...(dto.amountCents < 0 ? { balanceCents: { gte: -dto.amountCents } } : {}) },
-        data: { balanceCents: { increment: dto.amountCents } },
-      });
-      if (count === 0) throw new UnprocessableEntityException({ message: 'O saldo do estúdio ficaria negativo.' });
-
-      await this.audit.record(
-        { actorId: actor.id, action: 'studio.balance', targetType: 'studio', targetId: studioId, data: { amountCents: dto.amountCents, note: dto.note } },
-        tx,
-      );
-      const estudio = await tx.studio.findUniqueOrThrow({ where: { id: studioId }, select: { balanceCents: true } });
-      return { balanceCents: estudio.balanceCents };
-    });
-  }
-
-  async listWithdrawals(query: ListWithdrawalsQueryDto): Promise<{ items: AdminWithdrawalRow[]; total: number }> {
-    const where: Prisma.WithdrawalWhereInput = query.status ? { status: query.status } : {};
-    const [rows, total] = await Promise.all([
-      this.prisma.withdrawal.findMany({
-        where,
-        include: { player: { select: { id: true, name: true, email: true } } },
-        orderBy: { createdAt: 'asc' },
-        ...pageArgs(query),
-      }),
-      this.prisma.withdrawal.count({ where }),
-    ]);
-    return { items: rows.map((r) => ({ ...toWithdrawalInfo(r), player: r.player })), total };
-  }
-
-  /**
-   * Paga ou recusa um saque. Recusado, o valor volta ao saldo. Pago, as
-   * recompensas validadas mais antigas que ele cobre viram PAID.
-   */
-  async processWithdrawal(actor: RequestUser, id: string, dto: ProcessWithdrawalDto): Promise<AdminWithdrawalRow> {
-    const saque = await this.prisma.$transaction(async (tx) => {
-      const { count } = await tx.withdrawal.updateMany({
-        where: { id, status: 'REQUESTED' },
-        data: { status: dto.status, note: dto.note, processedAt: new Date(), processedById: actor.id },
-      });
-      if (count === 0) {
-        const existe = await tx.withdrawal.findUnique({ where: { id }, select: { id: true } });
-        if (!existe) throw new NotFoundException({ message: 'Saque não encontrado.' });
-        throw new ConflictException({ message: 'Este saque já foi processado.' });
-      }
-      const atual = await tx.withdrawal.findUniqueOrThrow({ where: { id } });
-
-      if (dto.status === 'REJECTED') {
-        await tx.playerProfile.update({ where: { userId: atual.playerId }, data: { balanceCents: { increment: atual.amountCents } } });
-        await tx.ledgerEntry.updateMany({ where: { withdrawalId: id }, data: { status: 'CANCELED' } });
-      } else {
-        await markRewardsPaid(tx, atual.playerId, atual.amountCents);
-      }
-
-      await this.audit.record(
-        { actorId: actor.id, action: `withdrawal.${dto.status.toLowerCase()}`, targetType: 'withdrawal', targetId: id, data: { note: dto.note } },
-        tx,
-      );
-      await this.notifications.notify(
-        atual.playerId,
-        dto.status === 'PAID'
-          ? { type: 'WITHDRAWAL_PAID', title: 'Saque pago!', body: `${formatBRL(atual.amountCents)} foram enviados para a sua chave Pix.`, link: '/player/wallet', data: { withdrawalId: id } }
-          : {
-              type: 'WITHDRAWAL_REJECTED',
-              title: 'Saque recusado',
-              body: `${formatBRL(atual.amountCents)} voltaram para o seu saldo.${dto.note ? ` Motivo: ${dto.note}` : ''}`,
-              link: '/player/wallet',
-              data: { withdrawalId: id },
-            },
-        tx,
-      );
-      return tx.withdrawal.findUniqueOrThrow({ where: { id }, include: { player: { select: { id: true, name: true, email: true } } } });
-    });
-    return { ...toWithdrawalInfo(saque), player: saque.player };
-  }
-
   private async userOf(id: string): Promise<UserRow> {
     const user = await this.prisma.user.findUnique({ where: { id }, include: comEstudio });
     if (!user) throw new NotFoundException({ message: 'Usuário não encontrado.' });
     return user;
-  }
-
-  private async studioOf(studioId: string | undefined) {
-    if (!studioId) {
-      throw new BadRequestException({
-        message: 'Confira os campos destacados.',
-        code: ErrorCode.VALIDATION_ERROR,
-        fields: { studioId: 'Escolha o estúdio da conta.' },
-      });
-    }
-    const estudio = await this.prisma.studio.findUnique({ where: { id: studioId } });
-    if (!estudio) throw new NotFoundException({ message: 'Estúdio não encontrado.' });
-    return estudio;
   }
 
   private async assertEmailFree(email: string) {
@@ -353,9 +235,13 @@ export class AdminService {
   }
 
   /** Admin cuida da plataforma, mas não de Owners (RN-01). */
-  private assertMayManage(actor: RequestUser, alvo: { role: UserRole }) {
+  private assertMayManage(actor: RequestUser, alvo: { id: string; role: UserRole }) {
     if (actor.role === 'ADMIN' && alvo.role === 'OWNER') {
       throw new ForbiddenException({ message: 'Só um Owner altera outro Owner.', code: ErrorCode.ROLE_NOT_ALLOWED });
+    }
+    // Admin gerencia a si mesmo, mas não outro Admin: trocar dados dele e pedir "redefinir senha" é tomar a conta (B-11).
+    if (actor.role === 'ADMIN' && alvo.role === 'ADMIN' && alvo.id !== actor.id) {
+      throw new ForbiddenException({ message: 'Só um Owner altera outro administrador.', code: ErrorCode.ROLE_NOT_ALLOWED });
     }
   }
 
@@ -390,14 +276,3 @@ function toRow(user: UserRow): AdminUserRow {
   };
 }
 
-function toStudio(estudio: Prisma.StudioGetPayload<{ include: { _count: { select: { members: true; games: true } } } }>): StudioSummary {
-  return {
-    id: estudio.id,
-    name: estudio.name,
-    cnpj: estudio.cnpj,
-    website: estudio.website,
-    members: estudio._count.members,
-    games: estudio._count.games,
-    createdAt: estudio.createdAt.toISOString(),
-  };
-}

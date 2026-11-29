@@ -1,21 +1,28 @@
 import { compare, getRounds, hash } from 'bcryptjs';
+import { bcryptCost } from '../../config/env';
 
-/** Custo do bcrypt: 12 por padrão (`BCRYPT_COST`, de 10 a 15). Hashes mais fracos são refeitos no próximo login. */
-export function bcryptCost(): number {
-  const valor = Number(process.env.BCRYPT_COST ?? 12);
-  return Number.isFinite(valor) ? Math.min(15, Math.max(10, Math.trunc(valor))) : 12;
+/** Custo do bcrypt (ver `config/env.ts`). Hashes mais fracos são refeitos no próximo login. */
+export { bcryptCost };
+
+/**
+ * Hash de uma senha qualquer, para a comparação levar o mesmo tempo quando o
+ * e-mail não existe. Feito uma vez, com o MESMO custo das contas reais: com
+ * custo menor a resposta de e-mail inexistente sairia bem mais rápida.
+ */
+let hashFalso: Promise<string> | null = null;
+function falso(): Promise<string> {
+  return (hashFalso ??= hash('senha-que-nunca-confere', bcryptCost()));
 }
-
-/** Hash de uma senha qualquer, para a comparação levar o mesmo tempo quando o e-mail não existe. */
-const HASH_FALSO = '$2b$10$CwTycUXWue0Thq9StjUM0uJ8.hnbeXa4H0R3XuW8b8zqqzH2Hq6ce';
 
 export function hashPassword(senha: string): Promise<string> {
   return hash(senha, bcryptCost());
 }
 
-/** Compara mesmo sem conta: não dá para descobrir e-mails pelo tempo de resposta. */
-export function verifyPassword(senha: string, hashGuardado: string | null | undefined): Promise<boolean> {
-  return compare(senha, hashGuardado ?? HASH_FALSO).catch(() => false);
+/** Compara mesmo sem conta (ou com convite sem senha): não dá para descobrir e-mails pelo tempo de resposta. */
+export async function verifyPassword(senha: string, hashGuardado: string | null | undefined): Promise<boolean> {
+  const usavel = hashGuardado && hashGuardado !== UNUSABLE_PASSWORD_HASH ? hashGuardado : null;
+  const resultado = await compare(senha, usavel ?? (await falso())).catch(() => false);
+  return usavel ? resultado : false;
 }
 
 /** Hash feito com custo menor que o atual — vale refazer quando a senha acabou de ser conferida. */

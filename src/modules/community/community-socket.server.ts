@@ -4,12 +4,12 @@ import { HttpAdapterHost } from '@nestjs/core';
 import type { IncomingMessage, Server } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, type WebSocket } from 'ws';
-import type { JwtPayload, RequestUser } from '../../common/interfaces/jwt-payload.interface';
+import type { RequestUser } from '../../common/interfaces/jwt-payload.interface';
 import { SecurityLogService } from '../../common/security/security-log.service';
-import { TokenService } from '../../common/security/token.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CommunityHub } from './community.hub';
 import { CommunityService } from './community.service';
+import { CommunityTicketService } from './community-ticket.service';
 
 /** Pings a cada 30 s derrubam conexões mortas (aba fechada sem despedida) e revalidam a sessão. */
 const PING_MS = 30_000;
@@ -26,8 +26,8 @@ interface Conexao {
 }
 
 /**
- * `new WebSocket('ws://host/api/community/ws?gameId=…', ['orbit.v1', token])`.
- * O token vai no cabeçalho `Sec-WebSocket-Protocol`, nunca na URL. As mesmas
+ * `new WebSocket('ws://host/api/community/ws?gameId=…', ['orbit.v1', ticket])`.
+ * O ticket (30 s, uso único) vai no cabeçalho `Sec-WebSocket-Protocol`, nunca na URL. As mesmas
  * regras do `JwtAuthGuard` e do `CommunityAccessGuard` valem aqui, mais a
  * conferência de Origin; quem não passa recebe o status HTTP no upgrade.
  */
@@ -41,11 +41,25 @@ export class CommunitySocketServer implements OnApplicationBootstrap, OnApplicat
   });
   private readonly conexoes = new Map<WebSocket, Conexao>();
   private pinger?: NodeJS.Timeout;
+  /** Tentativas de upgrade por IP na janela atual (30 por minuto). */
+  private readonly upgrades = new Map<string, { inicio: number; total: number }>();
+
+  private upgradeExcedeu(ip: string): boolean {
+    const agora = Date.now();
+    if (this.upgrades.size > 5_000) for (const [chave, v] of this.upgrades) if (agora - v.inicio > 60_000) this.upgrades.delete(chave);
+    const atual = this.upgrades.get(ip);
+    if (!atual || agora - atual.inicio > 60_000) {
+      this.upgrades.set(ip, { inicio: agora, total: 1 });
+      return false;
+    }
+    atual.total += 1;
+    return atual.total > 30;
+  }
 
   constructor(
     private readonly adapterHost: HttpAdapterHost,
     private readonly config: ConfigService,
-    private readonly tokens: TokenService,
+    private readonly tickets: CommunityTicketService,
     private readonly prisma: PrismaService,
     private readonly community: CommunityService,
     private readonly hub: CommunityHub,
@@ -59,6 +73,13 @@ export class CommunitySocketServer implements OnApplicationBootstrap, OnApplicat
     server.on('upgrade', (request: IncomingMessage, socket: Duplex, head: Buffer) => {
       const url = new URL(request.url ?? '', 'http://localhost');
       if (url.pathname !== path) return;
+
+      // O upgrade não passa pelos guards do Nest: limite por IP antes de verificar o JWT e consultar o banco.
+      if (this.upgradeExcedeu(request.socket.remoteAddress ?? 'desconhecido')) {
+        socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
 
       this.authorize(request, url)
         .then(({ gameId, conexao }) =>
@@ -132,25 +153,22 @@ export class CommunitySocketServer implements OnApplicationBootstrap, OnApplicat
       .split(',')
       .map((p) => p.trim())
       .filter(Boolean);
-    const token = protocolos.find((p) => p !== WS_PROTOCOL);
+    // O subprotocolo leva um ticket de uso único (`POST games/:id/community/ws-ticket`), nunca o JWT de acesso.
+    const ticket = protocolos.find((p) => p !== WS_PROTOCOL);
     const gameId = url.searchParams.get('gameId');
-    if (!protocolos.includes(WS_PROTOCOL) || !token || !gameId) throw 401;
+    if (!protocolos.includes(WS_PROTOCOL) || !ticket || !gameId) throw 401;
 
-    let payload: JwtPayload;
-    try {
-      payload = await this.tokens.verify<JwtPayload>('access', token);
-    } catch {
-      throw 401;
-    }
-    if (payload.jti && (await this.prisma.revokedToken.findUnique({ where: { jti: payload.jti } }))) throw 401;
+    const resgatado = await this.tickets.redeem(ticket, gameId);
+    // O ticket nasceu de um token de acesso: se ele foi revogado (logout) entre o pedido e a conexão, a conexão cai.
+    if (resgatado.accessJti && (await this.prisma.revokedToken.findUnique({ where: { jti: resgatado.accessJti } }))) throw 401;
 
     const user = await this.prisma.user.findUnique({
-      where: { id: payload.sub },
+      where: { id: resgatado.userId },
       select: { id: true, role: true, status: true, studioId: true, studioPermission: true, sessionsValidAfter: true },
     });
     if (!user || user.status !== 'ACTIVE') throw 401;
     const invalidadasEm = user.sessionsValidAfter ? Math.floor(user.sessionsValidAfter.getTime() / 1000) : 0;
-    if ((payload.iat ?? 0) < invalidadasEm) throw 401;
+    if (resgatado.accessIat < invalidadasEm) throw 401;
 
     const abertas = [...this.conexoes.values()].filter((c) => c.userId === user.id).length;
     if (abertas >= MAX_CONEXOES_POR_CONTA) throw 429;
@@ -167,6 +185,6 @@ export class CommunitySocketServer implements OnApplicationBootstrap, OnApplicat
       this.logger.debug(`Socket recusado (${viewer.id}, ${gameId}): ${(error as Error).message}`);
       throw 403;
     }
-    return { gameId, conexao: { userId: user.id, jti: payload.jti, iat: payload.iat ?? 0 } };
+    return { gameId, conexao: { userId: user.id, jti: resgatado.accessJti, iat: resgatado.accessIat } };
   }
 }

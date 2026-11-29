@@ -344,3 +344,6 @@ export const WITHDRAWAL_DAILY_LIMIT_CENTS = 100_000;
 
 /** Validade do link de redefinição de senha. */
 export const RESET_TOKEN_TTL_MINUTES = 60;
+
+/** Convite recusado porque o e-mail já tem conta em outro lugar: a mensagem não diz isso (auditoria M-03). */
+export const MENSAGEM_CONVITE_RECUSADO = 'Não foi possível enviar o convite para este e-mail.';

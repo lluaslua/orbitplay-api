@@ -2,7 +2,7 @@ import { Type } from 'class-transformer';
 import { IsInt, IsOptional, Max, Min } from 'class-validator';
 import type { Response } from 'express';
 
-/** `?page=2&pageSize=20`. Sem `page`, a lista vem inteira até o teto. */
+/** `?page=2&pageSize=20`. Sem eles: página 1 com 50 itens. O total vem em `X-Total-Count`. */
 export class PaginationQueryDto {
   @IsOptional()
   @Type(() => Number)
@@ -18,13 +18,13 @@ export class PaginationQueryDto {
   pageSize?: number;
 }
 
-/** Teto de uma lista pedida sem `page` — é como o app pede hoje. */
-const TETO_SEM_PAGINA = 500;
+/** Tamanho de página quando o cliente não pede (auditoria B-14): a lista nunca sai inteira de uma vez. */
+const TAMANHO_PADRAO = 50;
 
 export function pageArgs(query: PaginationQueryDto): { skip: number; take: number } {
-  if (!query.page) return { skip: 0, take: TETO_SEM_PAGINA };
-  const pageSize = query.pageSize ?? 20;
-  return { skip: (query.page - 1) * pageSize, take: pageSize };
+  const pageSize = query.pageSize ?? TAMANHO_PADRAO;
+  const page = query.page ?? 1;
+  return { skip: (page - 1) * pageSize, take: pageSize };
 }
 
 /**

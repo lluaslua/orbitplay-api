@@ -8,6 +8,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { AchievementsService } from '../player/achievements.service';
 import { insightsFromSession } from './session-insights';
+import { toJson } from '../../common/json';
 
 type Analysis = Pick<SessionDetail, 'classification' | 'evaluation' | 'telemetry'> & { provider: string };
 
@@ -110,7 +111,7 @@ export class AnalysisService {
       await this.prisma.$transaction(async (tx) => {
         await tx.session.update({
           where: { id: sessionId },
-          data: { analysis: analise as unknown as Prisma.InputJsonValue },
+          data: { analysis: toJson(analise) },
         });
         if (!rascunhos.length) return;
 

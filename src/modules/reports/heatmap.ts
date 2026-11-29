@@ -23,54 +23,83 @@ function pontoDe(payload: unknown): Ponto | null {
  * células — o "Collect scene GRID Global position" das notas do Figma — e leva
  * a menor célula a 0,0,0 ("Move to 0,0,0").
  */
-export function buildHeatmap(map: string, eventos: PositionEvent[], cellSize: number, sessions: number): HeatmapExport {
-  const celulas = new Map<string, { i: number; j: number; k: number; samples: number; deaths: number }>();
-  let totalSamples = 0;
-  let totalDeaths = 0;
+export class HeatmapBuilder {
+  private readonly celulas = new Map<
+    string,
+    { i: number; j: number; k: number; samples: number; deaths: number }
+  >();
+  private totalSamples = 0;
+  private totalDeaths = 0;
 
-  for (const evento of eventos) {
-    const ponto = pontoDe(evento.payload);
-    if (!ponto) continue;
-    const i = Math.floor(ponto.x / cellSize);
-    const j = Math.floor(ponto.y / cellSize);
-    const k = Math.floor(ponto.z / cellSize);
-    const chave = `${i}:${j}:${k}`;
-    const celula = celulas.get(chave) ?? { i, j, k, samples: 0, deaths: 0 };
-    if (evento.type === 'DEATH') {
-      celula.deaths += 1;
-      totalDeaths += 1;
-    } else {
-      celula.samples += 1;
-      totalSamples += 1;
+  constructor(
+    private readonly map: string,
+    private readonly cellSize: number,
+  ) {}
+
+  /** Soma um lote de eventos: dá para montar o mapa lendo o banco aos poucos, sem juntar tudo na memória. */
+  add(eventos: PositionEvent[]): void {
+    const { cellSize, celulas } = this;
+    for (const evento of eventos) {
+      const ponto = pontoDe(evento.payload);
+      if (!ponto) continue;
+      const i = Math.floor(ponto.x / cellSize);
+      const j = Math.floor(ponto.y / cellSize);
+      const k = Math.floor(ponto.z / cellSize);
+      const chave = `${i}:${j}:${k}`;
+      const celula = celulas.get(chave) ?? { i, j, k, samples: 0, deaths: 0 };
+      if (evento.type === 'DEATH') {
+        celula.deaths += 1;
+        this.totalDeaths += 1;
+      } else {
+        celula.samples += 1;
+        this.totalSamples += 1;
+      }
+      celulas.set(chave, celula);
     }
-    celulas.set(chave, celula);
   }
 
-  const lista = [...celulas.values()];
-  const minimo = (eixo: 'i' | 'j' | 'k') => (lista.length ? Math.min(...lista.map((c) => c[eixo])) : 0);
-  const [mi, mj, mk] = [minimo('i'), minimo('j'), minimo('k')];
-  const maior = Math.max(1, ...lista.map((c) => c.samples + c.deaths));
+  /** Soma células que o banco já agregou (`GROUP BY` na grade): é o caminho do relatório, sem trazer os eventos. */
+  addCells(linhas: { i: number; j: number; k: number; samples: number; deaths: number }[]): void {
+    for (const { i, j, k, samples, deaths } of linhas) {
+      const chave = `${i}:${j}:${k}`;
+      const celula = this.celulas.get(chave) ?? { i, j, k, samples: 0, deaths: 0 };
+      celula.samples += samples;
+      celula.deaths += deaths;
+      this.totalSamples += samples;
+      this.totalDeaths += deaths;
+      this.celulas.set(chave, celula);
+    }
+  }
 
-  const cells: HeatmapCell[] = lista
-    .map((c) => ({
-      x: arredonda((c.i - mi + 0.5) * cellSize),
-      y: arredonda((c.j - mj + 0.5) * cellSize),
-      z: arredonda((c.k - mk + 0.5) * cellSize),
-      samples: c.samples,
-      deaths: c.deaths,
-      density: arredonda((c.samples + c.deaths) / maior),
-    }))
-    .sort((a, b) => b.density - a.density);
+  build(sessions: number): HeatmapExport {
+    const { map, cellSize, celulas, totalSamples, totalDeaths } = this;
+    const lista = [...celulas.values()];
+    const minimo = (eixo: 'i' | 'j' | 'k') =>
+      lista.length ? Math.min(...lista.map((c) => c[eixo])) : 0;
+    const [mi, mj, mk] = [minimo('i'), minimo('j'), minimo('k')];
+    const maior = Math.max(1, ...lista.map((c) => c.samples + c.deaths));
 
-  return {
-    map,
-    cellSize,
-    sessions,
-    totalSamples,
-    totalDeaths,
-    origin: { x: mi * cellSize, y: mj * cellSize, z: mk * cellSize },
-    cells,
-  };
+    const cells: HeatmapCell[] = lista
+      .map((c) => ({
+        x: arredonda((c.i - mi + 0.5) * cellSize),
+        y: arredonda((c.j - mj + 0.5) * cellSize),
+        z: arredonda((c.k - mk + 0.5) * cellSize),
+        samples: c.samples,
+        deaths: c.deaths,
+        density: arredonda((c.samples + c.deaths) / maior),
+      }))
+      .sort((a, b) => b.density - a.density);
+
+    return {
+      map,
+      cellSize,
+      sessions,
+      totalSamples,
+      totalDeaths,
+      origin: { x: mi * cellSize, y: mj * cellSize, z: mk * cellSize },
+      cells,
+    };
+  }
 }
 
 /**
@@ -88,9 +117,13 @@ export function heatmapToObj(heatmap: HeatmapExport): string {
 
   const cubo = (centro: { x: number; y: number; z: number }, lado: number) => {
     const m = lado / 2;
-    for (const dx of [-m, m]) for (const dy of [-m, m]) for (const dz of [-m, m]) {
-      linhas.push(`v ${arredonda(centro.x + dx)} ${arredonda(centro.y + dy)} ${arredonda(centro.z + dz)}`);
-    }
+    for (const dx of [-m, m])
+      for (const dy of [-m, m])
+        for (const dz of [-m, m]) {
+          linhas.push(
+            `v ${arredonda(centro.x + dx)} ${arredonda(centro.y + dy)} ${arredonda(centro.z + dz)}`,
+          );
+        }
     // Vértices na ordem (x,y,z) = --- --+ -+- -++ +-- +-+ ++- +++; faces com índice a partir de 1.
     const v = (n: number) => vertices + n;
     linhas.push(
@@ -113,7 +146,8 @@ export function heatmapToObj(heatmap: HeatmapExport): string {
   if (comMorte.length) {
     const maisMortes = Math.max(...comMorte.map((c) => c.deaths));
     linhas.push('o mortes');
-    for (const celula of comMorte) cubo(celula, heatmap.cellSize * (0.2 + 0.6 * (celula.deaths / maisMortes)));
+    for (const celula of comMorte)
+      cubo(celula, heatmap.cellSize * (0.2 + 0.6 * (celula.deaths / maisMortes)));
   }
 
   return `${linhas.join('\n')}\n`;

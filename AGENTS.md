@@ -13,11 +13,13 @@ A API é o backend do OrbitPlay em NestJS 11 com PostgreSQL via Prisma 6. Ela cu
 | `npm run start:dev` | API em watch em http://localhost:3333/api |
 | `npm run typecheck` | Verificação obrigatória antes de entregar |
 | `npm run build` | Build de produção em `dist/` |
+| `npm run test:unit` | Jest das funções puras (recompensa, Pix, webhook, senha, heatmap...), sem banco |
 | `npm run test:e2e` | Jest e2e contra o banco do `.env`, depois do seed |
 | `npm run db:migrate` | Cria migração nova a partir do `schema.prisma` |
 | `npm run db:deploy` | Aplica as migrações existentes |
 | `npm run db:seed` | Apaga o banco e carrega as contas e os dados de demonstração |
-| `npm run db:up` / `db:down` | Postgres local em `.pgdata` na porta 5433 (caminho do `pg_ctl` é do Windows) |
+| `npm run db:up` / `db:down` / `db:status` | Postgres local em `.pgdata` na porta 5433 (`scripts/db.mjs` acha o `pg_ctl`; defina `PG_CTL` se não achar) |
+| `npm run lint` | ESLint (typescript-eslint) |
 | `npm run format` | Prettier em `src`, `prisma` e `test` |
 
 O critério de sucesso verificável é `npm run typecheck` e `npm run test:e2e` passando, mais a rota afetada chamada de verdade com a API no ar. Rode e reporte a saída real, inclusive falha. Nada de "deve funcionar".
@@ -114,3 +116,5 @@ Agente não faz commit nem push sem pedido explícito, e nunca faz force push, `
 5. Migração nova gerada pelo Prisma e aplicada do zero com `db:reset`.
 6. Se o diff instalou ou atualizou pacote, `npm audit` não mostra alerta novo.
 7. Variável nova do `.env` está no `.env.example`.
+
+Estado em 27/11/2026: `npm audit` com 0 alertas. O `@nestjs/cli` subiu para 12 (limpou `glob` e `minimatch`). `prisma` e `@prisma/client` ficam **fixos em 6.12.0**: o `npm audit fix` só aceitou a 6.12.0; as mais novas da linha 6 que testei (até a 6.19.3) trazem o `effect` vulnerável (alto) e o Prisma 7 mantém esse alerta e ainda exige `prisma.config.ts` e adapter de driver, então não resolve. Não use `^` nessas duas dependências nem rode `npm update` nelas sem conferir o `npm audit`; revise quando o Prisma 8 sair da fase rc.
