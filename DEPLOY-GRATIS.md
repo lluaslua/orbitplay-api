@@ -67,7 +67,7 @@ $env:VITE_IMAGENS_ORIGEM = "https://<ref>.supabase.co"
 npm run build:win
 ```
 
-O app empacotado roda em `app://orbitplay` e manda essa origem à API, por isso o `render.yaml` traz `CORS_ORIGINS=app://orbitplay,null`. O `null` e o `ALLOW_NULL_ORIGIN` só servem ao instalador antigo (que rodava em `file://`): depois que todos atualizarem, deixe `CORS_ORIGINS=app://orbitplay` e apague o `ALLOW_NULL_ORIGIN`.
+O app empacotado roda em `app://orbitplay` e manda essa origem à API, por isso o `render.yaml` traz `CORS_ORIGINS=app://orbitplay`. A origem `null` do instalador antigo (que rodava em `file://`) está fechada: quem ainda usa esse instalador precisa instalar o novo.
 
 ## 6. Cuidados
 

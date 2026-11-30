@@ -11,12 +11,9 @@ services:
         value: staging
       - key: ALLOW_SANDBOX_PAYMENTS
         value: "true"
-      # O app desktop manda a origem app://orbitplay. O "null" (e ALLOW_NULL_ORIGIN) só serve ao instalador
-      # antigo, que rodava em file://: depois de todos atualizarem, deixe só app://orbitplay e apague o ALLOW_NULL_ORIGIN.
-      - key: ALLOW_NULL_ORIGIN
-        value: "true"
+      # O app desktop manda a origem app://orbitplay. A origem "null" (instalador antigo, em file://) está fechada (B-01).
       - key: CORS_ORIGINS
-        value: "app://orbitplay,null"
+        value: "app://orbitplay"
       # O cadastro só vale depois do código de 6 dígitos enviado por e-mail: exige SMTP_URL e MAIL_FROM no painel
       # (ver DEPLOY-GRATIS.md). Sem e-mail a API nem sobe em produção.
       - key: BUILD_MAX_SIZE_MB
