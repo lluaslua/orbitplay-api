@@ -36,15 +36,16 @@ O Render monta a imagem a partir do repositório (`Dockerfile`, `.dockerignore` 
 4. **Se o Render atribuir outro nome** ao serviço, ajuste `PUBLIC_API_URL` e `APP_URL` e faça *Manual Deploy*.
 5. O serviço é **Blueprint managed**: mudar uma variável que está no `render.yaml` direto no painel pode ser desfeito no próximo sync. Mude no arquivo também.
 
-### E-mail (opcional)
+### E-mail (necessário para o cadastro)
 
-Sem `SMTP_URL` a API não envia e-mail (só registra o erro no log), por isso o `render.yaml` deixa `EMAIL_VERIFICATION=false`: com ela ligada e sem e-mail, ninguém consegue se cadastrar. O "esqueci a senha" também não envia nada.
+O cadastro vale depois do **código de 6 dígitos enviado por e-mail** (`EMAIL_VERIFICATION=true`, o padrão do `render.yaml`), e o "esqueci minha senha" manda um link: os dois precisam de SMTP. Sem `SMTP_URL` a API não envia nada (só registra o erro no log) e ninguém consegue se cadastrar; para uma API sem e-mail, troque `EMAIL_VERIFICATION` para `false`.
 
-Para ligar, com Gmail: ative a verificação em duas etapas, crie uma *senha de app* em https://myaccount.google.com/apppasswords e adicione no Render:
+Com Gmail: ative a verificação em duas etapas, crie uma *senha de app* em https://myaccount.google.com/apppasswords e adicione no Render:
 
 - `SMTP_URL` = `smtps://seuemail%40gmail.com:SENHA-DE-APP@smtp.gmail.com:465` (o `@` do e-mail vira `%40`)
 - `MAIL_FROM` = `OrbitPlay <seuemail@gmail.com>`
-- troque `EMAIL_VERIFICATION` para `true`.
+
+O link do e-mail de senha abre o app pelo protocolo `orbitplay://`: com o `APP_URL` apontando para `https://<api>/api/open`, o clique no e-mail abre a página da API, que reabre o link no OrbitPlay instalado.
 
 ## 4. Dados de demonstração (opcional)
 
