@@ -29,11 +29,14 @@ export class RewardService {
     perguntas: TestQuestion[];
     respostas: Record<string, AnswerValue>;
     bugsReported: number;
+    /** Bugs confirmados pelo jogo ou pelo plug-in. Só eles pagam o bônus de bug na hora; os demais esperam o estúdio (M-06). */
+    bugsConfirmados?: number;
     rewardPerSessionCents: number;
     /** Estado da partida (teste com build). `null` no teste sem build. */
     jogo: PlayStatus | null;
   }): Promise<SessionEvaluation> {
     const { perguntas, respostas, bugsReported, rewardPerSessionCents, jogo } = entrada;
+    const bugsPagos = entrada.bugsConfirmados ?? bugsReported;
     // Só resposta escrita conta como texto na nota; data, hora, link de arquivo e escolhas contam como preenchidas.
     const paraNota = Object.fromEntries(
       perguntas
@@ -49,7 +52,7 @@ export class RewardService {
       this.settings.get('tierRules', DEFAULT_TIER_RULES),
     ]);
     const xp = xpFor(regrasXp, completo, bugsReported);
-    const credito = rewardFor(rewardPerSessionCents, bonus, completo, bugsReported);
+    const credito = rewardFor(rewardPerSessionCents, bonus, completo, bugsPagos);
     const maiorTexto = Math.max(0, ...Object.values(paraNota).map((v) => (typeof v === 'string' ? v.trim().length : 0)));
     return { feedback, xp, credito, recompensa: credito.totalCents, maiorTexto, regrasTier };
   }

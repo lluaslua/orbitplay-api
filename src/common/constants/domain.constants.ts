@@ -342,6 +342,12 @@ export const MIN_WITHDRAWAL_CENTS = 2000;
 /** Teto do que um jogador saca em 24 h, somando os saques que não foram recusados. */
 export const WITHDRAWAL_DAILY_LIMIT_CENTS = 100_000;
 
+/**
+ * Quanto tempo a recompensa de uma sessão ainda não avaliada fica fora do que o tester pode sacar (auditoria A-03).
+ * O saldo mostra o valor na hora; o saque só libera depois que o estúdio avalia a sessão ou passado este prazo.
+ */
+export const REWARD_HOLD_DAYS = 7;
+
 /** Validade do link de redefinição de senha. */
 export const RESET_TOKEN_TTL_MINUTES = 60;
 

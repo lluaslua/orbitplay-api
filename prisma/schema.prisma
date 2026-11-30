@@ -525,6 +525,8 @@ model Participation {
   progress        Float               @default(0)
   rewardCents     Int
   rewardStatus    RewardStatus        @default(PENDING)
+  /// Bug informado só pelo tester (sem evento do jogo ou do plug-in): o bônus de bug espera a aprovação do estúdio (auditoria M-06).
+  bugBonusWithheld Boolean            @default(false)
   xpEarned        Int                 @default(0)
   consentAt       DateTime?
   videoKey        String?

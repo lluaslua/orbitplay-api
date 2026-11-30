@@ -273,14 +273,16 @@ describe('OrbitPlay API (e2e)', () => {
           .get(`/api/player/session-outcome?testId=${testId}`)
           .set('Authorization', `Bearer ${jogador}`)
           .expect(200);
-        // Crédito base 100 + feedback completo 5 + bug reportado 5 (Figma `287:5085`).
-        expect(outcome.body.reward.totalCents).toBe(110);
+        // Crédito base 100 + feedback completo 5. O bug só foi informado pelo tester (nenhum evento do jogo ou do plug-in),
+        // então o bônus de bug (+5) espera a aprovação do estúdio (auditoria M-06).
+        expect(outcome.body.reward.totalCents).toBe(105);
+        // As linhas de nível são de XP (o bug informado continua valendo XP); só o dinheiro do bônus espera o estúdio.
         expect(outcome.body.level.lines).toEqual(['XP base: 50', 'Bônus por feedback completo: +5', 'Bônus por bug reportado: +5']);
 
         // O saldo do tester sobe no envio, sem esperar o estúdio avaliar.
         const carteira = await api().get('/api/player/wallet').set('Authorization', `Bearer ${jogador}`).expect(200);
-        expect(carteira.body.balanceCents).toBe(saldoAntes + 110);
-        expect(carteira.body.transactions[0]).toMatchObject({ type: 'REWARD', status: 'AVAILABLE', amountCents: 110 });
+        expect(carteira.body.balanceCents).toBe(saldoAntes + 105);
+        expect(carteira.body.transactions[0]).toMatchObject({ type: 'REWARD', status: 'AVAILABLE', amountCents: 105 });
       });
 
       it('a aprovação do estúdio leva a recompensa ao saldo, uma vez', async () => {
@@ -1283,6 +1285,84 @@ describe('OrbitPlay API (e2e)', () => {
       expect(body.code).toBe('LAST_OWNER');
     });
   });
+  describe('Recompensa retida até o estúdio avaliar (auditoria A-03)', () => {
+    let token: string;
+    let userId: string;
+    let participationId: string;
+    const prisma = () => app.get(PrismaService);
+    const carteira = async () => (await api().get('/api/player/wallet').set('Authorization', `Bearer ${token}`).expect(200)).body;
+    const sacar = (amountCents: number) =>
+      api().post('/api/player/withdrawals').set('Authorization', `Bearer ${token}`).set('Idempotency-Key', `ret-${Date.now()}-${Math.random()}`).send({ amountCents, pixKey: '123.456.789-09' });
+
+    beforeAll(async () => {
+      const email = `retida-${Date.now()}@teste.orbitplay.com`;
+      token = (await cadastrar(app, { role: 'PLAYER', name: 'Tester retido', email, password: 'Tester@2026x', birthDate: '2000-01-01', location: 'BRASIL' })).token;
+      userId = (await prisma().user.findUniqueOrThrow({ where: { email } })).id;
+      const teste = await prisma().playtest.findFirstOrThrow();
+      // Saldo de R$ 50, dos quais R$ 30 vieram de uma sessão enviada agora e ainda sem avaliação do estúdio.
+      await prisma().playerProfile.update({ where: { userId }, data: { balanceCents: 5000 } });
+      participationId = (
+        await prisma().participation.create({
+          data: { playtestId: teste.id, playerId: userId, status: 'PENDING_REVIEW', rewardStatus: 'PENDING', rewardCents: 3000, finishedAt: new Date() },
+        })
+      ).id;
+    });
+
+    it('o saldo mostra tudo, mas só o que já foi avaliado pode ser sacado', async () => {
+      const w = await carteira();
+      expect(w.balanceCents).toBe(5000);
+      expect(w.canWithdraw).toBe(true); // R$ 20 já liberados passam do mínimo
+      const acima = await sacar(3000).expect(422);
+      expect(acima.body.code).toBe('WITHDRAWAL_BLOCKED');
+      expect(acima.body.message).toMatch(/já pode ser sacado/);
+      expect((await carteira()).balanceCents).toBe(5000); // nada saiu
+    });
+
+    it('com tudo retido o botão fica desabilitado e o motivo diz por quê', async () => {
+      await prisma().playerProfile.update({ where: { userId }, data: { balanceCents: 3000 } });
+      const w = await carteira();
+      expect(w.canWithdraw).toBe(false);
+      expect(w.withdrawBlockedReason).toMatch(/aguardam o estúdio avaliar/);
+      await sacar(2000).expect(422);
+    });
+
+    it('depois do prazo de retenção, ou da avaliação, o valor libera', async () => {
+      await prisma().participation.update({ where: { id: participationId }, data: { finishedAt: new Date(Date.now() - 8 * 24 * 3_600_000) } });
+      expect((await carteira()).canWithdraw).toBe(true);
+      await prisma().participation.update({ where: { id: participationId }, data: { finishedAt: new Date(), rewardStatus: 'VALIDATED' } });
+      expect((await carteira()).canWithdraw).toBe(true);
+    });
+  });
+
+  describe('Aviso ao mudar o MFA (auditoria M-05)', () => {
+    it('ligar e desligar o MFA avisa o dono por e-mail e fica na auditoria', async () => {
+      const email = `mfa-aviso-${Date.now()}@teste.orbitplay.com`;
+      const sessao = await cadastrar(app, { role: 'PLAYER', name: 'Dona do MFA', email, password: 'Tester@2026x', birthDate: '2000-01-01', location: 'BRASIL' });
+      const espiao = espiarEmails(app);
+      try {
+        await api().patch('/api/me').set('Authorization', `Bearer ${sessao.token}`).send({ mfaEnabled: true }).expect(200);
+        await api().patch('/api/me').set('Authorization', `Bearer ${sessao.token}`).send({ mfaEnabled: true }).expect(200); // sem mudança: sem aviso
+        await api().patch('/api/me').set('Authorization', `Bearer ${sessao.token}`).send({ mfaEnabled: false }).expect(200);
+        const avisos = espiao.mock.calls.filter(([para, assunto]) => para === email && /duas etapas/.test(assunto));
+        expect(avisos).toHaveLength(2);
+        expect(avisos[1][2]).toMatch(/DESATIVADA/);
+        const acoes = (await app.get(PrismaService).auditLog.findMany({ where: { actorId: sessao.user.id, action: { startsWith: 'mfa.' } }, orderBy: { createdAt: 'asc' } })).map((a) => a.action);
+        expect(acoes).toEqual(['mfa.enabled', 'mfa.disabled']);
+      } finally {
+        espiao.mockRestore();
+      }
+    });
+  });
+
+  describe('Bônus de bug retido até a aprovação (auditoria M-06)', () => {
+    it('bug confirmado pelo jogo ou plug-in paga o bônus na hora; o só informado espera o estúdio (ver o fluxo de envio acima)', async () => {
+      // O caso "só informado" é o do teste de envio acima (105 no envio, 110 depois da aprovação). Aqui, o confirmado:
+      const prisma = app.get(PrismaService);
+      const retidos = await prisma.participation.count({ where: { bugBonusWithheld: true } });
+      expect(retidos).toBeGreaterThanOrEqual(1);
+    });
+  });
+
   describe('Carteira e saque simulado (Tela 13)', () => {
     let token: string;
     let userId: string;

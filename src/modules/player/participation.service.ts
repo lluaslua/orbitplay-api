@@ -161,10 +161,17 @@ export class ParticipationService {
     await this.assertPlausibleSubmission(participacao.id, participacao.startedAt, dto, !jogo);
 
     const respostas = await this.storeFiles(participacao.id, teste.questions, requiredAnswers(teste.questions, dto.answers));
+    // Bug que o jogo ou o plug-in registraram paga o bônus na hora; o que só o tester informou espera o estúdio (M-06).
+    const bugsConfirmados =
+      dto.bugsReported > 0
+        ? (await this.prisma.sessionEvent.findMany({ where: { participationId: participacao.id, type: 'BUG', source: { in: ['SYSTEM', 'PLUGIN'] } }, distinct: ['label'], select: { id: true } })).length
+        : 0;
+    const bonusDeBugRetido = dto.bugsReported > 0 && bugsConfirmados === 0;
     const { feedback, xp, credito, recompensa, maiorTexto, regrasTier } = await this.rewards.evaluate({
       perguntas: teste.questions,
       respostas,
       bugsReported: dto.bugsReported,
+      bugsConfirmados,
       rewardPerSessionCents: teste.rewardPerSessionCents,
       jogo,
     });
@@ -197,6 +204,7 @@ export class ParticipationService {
             status: 'PENDING_REVIEW',
             rewardStatus: 'PENDING',
             rewardCents: recompensa,
+            bugBonusWithheld: bonusDeBugRetido,
             xpEarned: xp.total,
             finishedAt: new Date(),
             durationSeconds: duracao,

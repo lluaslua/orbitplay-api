@@ -1,6 +1,6 @@
 import { ForbiddenException, Injectable, UnprocessableEntityException } from '@nestjs/common';
-import type { Withdrawal } from '@prisma/client';
-import { MIN_WITHDRAWAL_CENTS, WITHDRAWAL_DAILY_LIMIT_CENTS } from '../../common/constants/domain.constants';
+import type { Prisma, Withdrawal } from '@prisma/client';
+import { MIN_WITHDRAWAL_CENTS, REWARD_HOLD_DAYS, WITHDRAWAL_DAILY_LIMIT_CENTS } from '../../common/constants/domain.constants';
 import { ErrorCode } from '../../common/constants/error-codes';
 import type { RequestUser } from '../../common/interfaces/jwt-payload.interface';
 import { formatBRL } from '../../common/utils/money';
@@ -14,7 +14,9 @@ import { normalizePixKey } from './pix-key';
 /**
  * Carteira do jogador (Tela 13). O saldo recebe a recompensa assim que o teste
  * é enviado; `pendingBalanceCents` só guarda o que sobrou de sessões antigas
- * ainda em análise.
+ * ainda em análise. O que dá para SACAR é o saldo menos a recompensa de sessões
+ * que o estúdio ainda não avaliou (por até `REWARD_HOLD_DAYS` dias): sem isso, dava para
+ * sacar antes de qualquer validação e a recusa depois não recuperava o dinheiro (A-03).
  */
 @Injectable()
 export class WalletService {
@@ -30,7 +32,9 @@ export class WalletService {
       this.prisma.withdrawal.findMany({ where: { playerId: user.id }, orderBy: { createdAt: 'desc' }, take: 20 }),
     ]);
 
-    const bloqueio = this.blockedReason(perfil.balanceCents, saques.some((s) => s.status === 'REQUESTED'));
+    const retido = await this.heldCents(this.prisma, user.id);
+    const sacavel = Math.max(0, perfil.balanceCents - retido);
+    const bloqueio = this.blockedReason(sacavel, saques.some((s) => s.status === 'REQUESTED'), perfil.balanceCents, retido);
     return {
       balanceCents: perfil.balanceCents,
       pendingBalanceCents: perfil.pendingBalanceCents,
@@ -61,9 +65,11 @@ export class WalletService {
       if (!perfil) throw new ForbiddenException({ message: 'Esta conta não tem perfil de jogador.' });
 
       const aberto = await tx.withdrawal.count({ where: { playerId: user.id, status: 'REQUESTED' } });
-      const bloqueio = this.blockedReason(perfil.balanceCents, aberto > 0);
+      const retido = await this.heldCents(tx, user.id);
+      const sacavel = Math.max(0, perfil.balanceCents - retido);
+      const bloqueio = this.blockedReason(sacavel, aberto > 0, perfil.balanceCents, retido);
       if (bloqueio) throw bloqueado(bloqueio);
-      if (amountCents > perfil.balanceCents) throw bloqueado('O valor passa do saldo disponível.');
+      if (amountCents > sacavel) throw bloqueado(retido > 0 ? `O valor passa do que já pode ser sacado (${formatBRL(sacavel)}).` : 'O valor passa do saldo disponível.');
 
       // Teto de 24 h, somando o que já saiu: vários saques pequenos não furam o limite.
       const { _sum } = await tx.withdrawal.aggregate({
@@ -97,10 +103,29 @@ export class WalletService {
   }
 
   /** O motivo vai pronto para o app — ele só habilita ou desabilita o botão (Tela 13, RN-03). */
-  private blockedReason(saldo: number, temSaqueAberto: boolean): string | null {
+  private blockedReason(sacavel: number, temSaqueAberto: boolean, saldo = sacavel, retido = 0): string | null {
     if (temSaqueAberto) return 'Já existe um saque em análise.';
-    if (saldo < MIN_WITHDRAWAL_CENTS) return `O saque mínimo é de ${formatBRL(MIN_WITHDRAWAL_CENTS)}.`;
+    if (sacavel < MIN_WITHDRAWAL_CENTS) {
+      // Saldo existe, mas está esperando o estúdio avaliar as sessões: o tester precisa saber por quê.
+      if (retido > 0 && saldo >= MIN_WITHDRAWAL_CENTS) {
+        return `${formatBRL(retido)} aguardam o estúdio avaliar suas sessões (ou ${REWARD_HOLD_DAYS} dias) para poder sacar.`;
+      }
+      return `O saque mínimo é de ${formatBRL(MIN_WITHDRAWAL_CENTS)}.`;
+    }
     return null;
+  }
+
+  /** Recompensa de sessões ainda sem avaliação do estúdio e dentro do prazo de retenção. */
+  private async heldCents(client: Prisma.TransactionClient | PrismaService, playerId: string): Promise<number> {
+    const { _sum } = await client.participation.aggregate({
+      where: {
+        playerId,
+        rewardStatus: 'PENDING',
+        finishedAt: { gte: new Date(Date.now() - REWARD_HOLD_DAYS * 24 * 3_600_000) },
+      },
+      _sum: { rewardCents: true },
+    });
+    return _sum.rewardCents ?? 0;
   }
 
   private async profileOf(playerId: string) {

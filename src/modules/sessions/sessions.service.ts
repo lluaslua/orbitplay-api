@@ -16,6 +16,8 @@ import { TokenService } from '../../common/security/token.service';
 import { AnswerFilesService } from '../../common/storage/answer-files.service';
 import { StorageService } from '../../common/storage/storage.service';
 import { formatBRL } from '../../common/utils/money';
+import { SettingsService } from '../../common/settings/settings.service';
+import { DEFAULT_REWARD_BONUSES } from '../../common/settings/settings.defaults';
 import type { RetestInviteInfo, Session } from '../../contracts';
 import { PrismaService } from '../../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -43,6 +45,7 @@ export class SessionsService {
     private readonly access: GameAccessService,
     private readonly achievements: AchievementsService,
     private readonly notifications: NotificationsService,
+    private readonly settings: SettingsService,
     config: ConfigService,
   ) {
     this.publicApiUrl = config.getOrThrow<string>('app.publicApiUrl');
@@ -118,6 +121,17 @@ export class SessionsService {
         throw new ConflictException({ message: 'Esta sessão já foi avaliada.', code: ErrorCode.SESSION_ALREADY_VALIDATED });
       }
 
+      // Bônus de bug que só o tester informou (sem evento do jogo ou do plug-in) esperou esta aprovação (M-06).
+      let extra = 0;
+      if (approved && participacao.bugBonusWithheld && sessao.bugsFound > 0) {
+        extra = (await this.settings.get('rewardBonuses', DEFAULT_REWARD_BONUSES)).bugReportedCents;
+        if (extra > 0) {
+          await tx.participation.update({ where: { id: participacao.id }, data: { rewardCents: { increment: extra } } });
+          await tx.ledgerEntry.updateMany({ where: { participationId: participacao.id }, data: { amountCents: { increment: extra } } });
+          participacao.rewardCents += extra;
+        }
+      }
+
       // Desde que a recompensa cai no saldo no envio do teste, o lançamento já
       // nasce AVAILABLE e aprovar não paga de novo. Sessões antigas ainda têm o
       // lançamento PENDING (valor em "em análise") e seguem o fluxo de antes.
@@ -138,6 +152,8 @@ export class SessionsService {
             where: { userId: participacao.playerId },
             data: { balanceCents: { decrement: participacao.rewardCents } },
           });
+        } else if (extra > 0) {
+          await tx.playerProfile.update({ where: { userId: participacao.playerId }, data: { balanceCents: { increment: extra } } });
         }
       } else {
         await tx.playerProfile.update({
