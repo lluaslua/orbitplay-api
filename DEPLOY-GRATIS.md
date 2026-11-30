@@ -25,7 +25,7 @@ O Render monta a imagem a partir do repositório (`Dockerfile`, `.dockerignore` 
 |---|---|
 | `DATABASE_URL` | a URI do passo 1.4 |
 | `PUBLIC_API_URL` | `https://<nome-do-servico>.onrender.com/api` |
-| `APP_URL` | `https://<nome-do-servico>.onrender.com` (precisa ser https) |
+| `APP_URL` | `https://<nome-do-servico>.onrender.com/api/open` (https; é a página que reabre o link de senha no app) |
 | `S3_ENDPOINT` | `https://<ref>.storage.supabase.co/storage/v1/s3` (copie de *Storage → S3*) |
 | `S3_BUCKET` | `orbitplay` |
 | `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` | as chaves do passo 1.3 |

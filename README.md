@@ -142,7 +142,7 @@ Tudo sob `/api`. Listas aceitam `?page=&pageSize=` e devolvem o total no cabeça
 | Carteira | `GET player/wallet` · `POST player/withdrawals` ⟳ | jogador |
 | Comunidade | `GET games/:gameId/community` · `POST …/community/ws-ticket` (ticket de 30 s, uso único, para o WebSocket) · `GET/POST …/channels/:channelId/messages` (`?after=` / `?before=`) · `POST …/messages/:id/reaction` · `DELETE …/messages/:id` | estúdio dono / tester que jogou |
 | Notificações | `GET notifications?unread=` · `GET notifications/unread-count` · `POST notifications/:id/read` · `POST notifications/read-all` | logado |
-| Sem login | `GET public/games?tab=` · `GET public/downloads` · `GET plugin/info` · `GET health` (prova de vida para a hospedagem) | público |
+| Sem login | `GET public/games?tab=` · `GET public/downloads` · `GET plugin/info` · `GET health` (prova de vida para a hospedagem) · `GET open` (página que reabre o link do e-mail no app desktop, por `orbitplay://`) | público |
 | Conteúdo | `GET content/tutorial` | logado |
 | Central | `GET/POST admin/users` · `PATCH admin/users/:id` · `…/status` · `…/role` · `POST …/password-reset` · `GET admin/audit-logs` · `GET/POST admin/studios` · `POST admin/studios/:id/balance` · `GET admin/withdrawals` · `PATCH admin/withdrawals/:id` | Owner / Admin |
 

@@ -58,6 +58,21 @@ describe('OrbitPlay API (e2e)', () => {
     });
   });
 
+  describe('Abrir o app pelo link do e-mail', () => {
+    it('serve a página que reabre o link no app, sem login e com CSP própria por hash', async () => {
+      const resposta = await api().get('/api/open/').expect(200);
+
+      expect(resposta.headers['content-type']).toMatch(/text\/html/);
+      expect(resposta.text).toContain('orbitplay://reset-password?token=');
+      // O fragmento com o token nunca vai ao servidor; a página só aceita o formato exato do link.
+      expect(resposta.text).toContain('[A-Za-z0-9_-]{20,128}');
+      const politica = resposta.headers['content-security-policy'];
+      expect(politica).toContain("script-src 'sha256-");
+      expect(politica).toContain("default-src 'none'");
+      expect(politica).not.toContain('unsafe-inline');
+    });
+  });
+
   describe('Login (Tela 01)', () => {
     it('recusa credencial inválida sem dizer se foi o e-mail ou a senha', async () => {
       const { body } = await api()
