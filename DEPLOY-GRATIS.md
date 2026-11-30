@@ -38,7 +38,7 @@ O Render monta a imagem a partir do repositório (`Dockerfile`, `.dockerignore` 
 
 ### E-mail (necessário para o cadastro)
 
-O cadastro vale depois do **código de 6 dígitos enviado por e-mail** (`EMAIL_VERIFICATION=true`, o padrão do `render.yaml`), e o "esqueci minha senha" manda um link: os dois precisam de SMTP. Sem `SMTP_URL` a API não envia nada (só registra o erro no log) e ninguém consegue se cadastrar; para uma API sem e-mail, troque `EMAIL_VERIFICATION` para `false`.
+O cadastro vale depois do **código de 6 dígitos enviado por e-mail**, o login pode pedir outro código ("MFA por e-mail", ligado na Minha conta) e o "esqueci minha senha" manda um link: tudo isso precisa de SMTP. Em produção a API **não sobe** sem um transporte de e-mail (`SMTP_URL`, `SMTP_HOST` ou `RESEND_API_KEY`).
 
 Com Gmail: ative a verificação em duas etapas, crie uma *senha de app* em https://myaccount.google.com/apppasswords e adicione no Render:
 

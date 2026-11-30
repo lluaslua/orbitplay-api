@@ -18,9 +18,7 @@ services:
       - key: CORS_ORIGINS
         value: "app://orbitplay,null"
       # O cadastro só vale depois do código de 6 dígitos enviado por e-mail: exige SMTP_URL e MAIL_FROM no painel
-      # (ver DEPLOY-GRATIS.md). Sem eles ninguém consegue se cadastrar; para desligar, troque para "false".
-      - key: EMAIL_VERIFICATION
-        value: "true"
+      # (ver DEPLOY-GRATIS.md). Sem e-mail a API nem sobe em produção.
       - key: BUILD_MAX_SIZE_MB
         value: "50"
       - key: STORAGE_DRIVER

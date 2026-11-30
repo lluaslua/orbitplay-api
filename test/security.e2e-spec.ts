@@ -14,6 +14,10 @@ import { assertPlausibleEvents } from '../src/common/security/telemetry-limits';
 import { assinaturaConfere } from '../src/common/storage/upload-filters';
 import { verifyWebhookSignature } from '../src/modules/payments/payment-gateway';
 import { PrismaService } from '../src/prisma/prisma.service';
+import { cadastrar } from './cadastro';
+
+// Nada de e-mail real nos testes: sem SMTP o MailService manda para o log (o .env não sobrescreve).
+process.env.SMTP_HOST = '';
 
 const SENHA_BOA = 'Orbit#Teste-2026';
 const PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==';
@@ -52,18 +56,10 @@ describe('Segurança da API (e2e)', () => {
       login('player@orbitplay.com', 'PLAYER'),
     ]);
     jogador2 = (
-      await api()
-        .post('/api/auth/register')
-        .send({ role: 'PLAYER', name: 'Outro', email: `j2-${Date.now()}@teste.orbitplay.com`, password: SENHA_BOA, birthDate: '2000-01-01', location: 'BRASIL' })
-        .expect(201)
-    ).body.token;
+      await cadastrar(app, { role: 'PLAYER', name: 'Outro', email: `j2-${Date.now()}@teste.orbitplay.com`, password: SENHA_BOA, birthDate: '2000-01-01', location: 'BRASIL' })
+    ).token;
     const email = `estudio-b-${Date.now()}@teste.orbitplay.com`;
-    estudioB = (
-      await api()
-        .post('/api/auth/register')
-        .send({ role: 'STUDIO', name: 'Bruno', email, password: SENHA_BOA, organization: 'Estúdio B' })
-        .expect(201)
-    ).body.token;
+    estudioB = (await cadastrar(app, { role: 'STUDIO', name: 'Bruno', email, password: SENHA_BOA, organization: 'Estúdio B' })).token;
     gameA = (await api().get('/api/games').set(auth(estudioA)).expect(200)).body[0].id;
   });
 
@@ -115,10 +111,7 @@ describe('Segurança da API (e2e)', () => {
 
     it('troca de senha invalida os tokens anteriores', async () => {
       const email = `troca-${Date.now()}@teste.orbitplay.com`;
-      const { body } = await api()
-        .post('/api/auth/register')
-        .send({ role: 'PLAYER', name: 'Troca', email, password: SENHA_BOA, birthDate: '2000-01-01', location: 'BRASIL' })
-        .expect(201);
+      const body = await cadastrar(app, { role: 'PLAYER', name: 'Troca', email, password: SENHA_BOA, birthDate: '2000-01-01', location: 'BRASIL' });
       await new Promise((r) => setTimeout(r, 1100));
       await api().post('/api/me/password').set(auth(body.token)).send({ currentPassword: SENHA_BOA, newPassword: 'Outra#Senha-2027' }).expect(200);
       await api().get('/api/auth/me').set(auth(body.token)).expect(401);
@@ -133,7 +126,7 @@ describe('Segurança da API (e2e)', () => {
 
   describe('Senhas', () => {
     it('recusa senha fraca, comum ou longa demais no cadastro', async () => {
-      const base = { role: 'PLAYER', name: 'Fraca', birthDate: '2000-01-01', location: 'BRASIL' };
+      const base = { role: 'PLAYER', name: 'Fraca', birthDate: '2000-01-01', location: 'BRASIL', acceptTerms: true };
       for (const password of ['curta1', '12345678', 'somenteletras', 'password', 'a'.repeat(80) + '1']) {
         await api().post('/api/auth/register').send({ ...base, email: `f-${Date.now()}@t.com`, password }).expect(400);
       }
@@ -157,14 +150,14 @@ describe('Segurança da API (e2e)', () => {
       const email = `ma-${Date.now()}@teste.orbitplay.com`;
       await api()
         .post('/api/auth/register')
-        .send({ role: 'OWNER', name: 'X', email, password: SENHA_BOA })
+        .send({ role: 'OWNER', name: 'X', email, password: SENHA_BOA, acceptTerms: true })
         .expect(400);
 
       // Campo que não faz parte do contrato derruba o pedido inteiro: nada é gravado.
       await api()
         .post('/api/auth/register')
         .send({
-          role: 'PLAYER', name: 'Mass', email, password: SENHA_BOA, birthDate: '2000-01-01', location: 'BRASIL',
+          role: 'PLAYER', name: 'Mass', email, password: SENHA_BOA, birthDate: '2000-01-01', location: 'BRASIL', acceptTerms: true,
           status: 'ACTIVE', studioPermission: 'MANAGE', teamPermissions: ['MANAGE_USERS'], balanceCents: 999999, xp: 99999, id: 'studio-001',
         })
         .expect(400);
@@ -173,14 +166,16 @@ describe('Segurança da API (e2e)', () => {
       // Sem os campos internos, o cadastro normal segue valendo e sai com o papel certo.
       const { body } = await api()
         .post('/api/auth/register')
-        .send({ role: 'PLAYER', name: 'Mass', email, password: SENHA_BOA, birthDate: '2000-01-01', location: 'BRASIL' })
+        .send({ role: 'PLAYER', name: 'Mass', email, password: SENHA_BOA, birthDate: '2000-01-01', location: 'BRASIL', acceptTerms: true })
         .expect(201);
       const user = await app.get(PrismaService).user.findUniqueOrThrow({ where: { email }, include: { player: true } });
       expect(user.role).toBe('PLAYER');
       expect(user.studioPermission).toBeNull();
       expect(user.teamPermissions).toEqual([]);
       expect(user.id).not.toBe('studio-001');
-      expect(body.user.role).toBe('PLAYER');
+      // `status: 'ACTIVE'` no corpo não pula a verificação do e-mail.
+      expect(user.status).toBe('PENDING');
+      expect(body).toEqual({ email });
       expect(user.player?.balanceCents ?? 0).toBe(0);
     });
 
@@ -603,7 +598,7 @@ describe('Segurança da API (e2e)', () => {
     const vapi = () => request(verificado.getHttpServer());
     const prisma = () => verificado.get(PrismaService);
     const hash = (valor: string) => createHash('sha256').update(valor).digest('hex');
-    const cadastro = (email: string) => ({ role: 'PLAYER', name: 'Nova Pessoa', email, password: SENHA_BOA, birthDate: '2000-01-01', location: 'BRASIL' });
+    const cadastro = (email: string) => ({ acceptTerms: true, role: 'PLAYER', name: 'Nova Pessoa', email, password: SENHA_BOA, birthDate: '2000-01-01', location: 'BRASIL' });
     /** O código só existe por e-mail; o teste grava um conhecido no lugar, como se o e-mail tivesse chegado. */
     const definirCodigo = async (email: string, codigo: string) => {
       const user = await prisma().user.findUniqueOrThrow({ where: { email } });
@@ -611,18 +606,16 @@ describe('Segurança da API (e2e)', () => {
     };
 
     beforeAll(async () => {
-      process.env.EMAIL_VERIFICATION = 'true';
       verificado = await criarApp(false);
     });
     afterAll(async () => {
       await verificado.close();
-      delete process.env.EMAIL_VERIFICATION;
     });
 
     it('cadastro novo não devolve sessão: a conta fica pendente até o código', async () => {
       const email = `pendente-${Date.now()}@teste.orbitplay.com`;
       const r = await vapi().post('/api/auth/register').send(cadastro(email)).expect(201);
-      expect(r.body).toEqual({ email, verificationRequired: true });
+      expect(r.body).toEqual({ email });
       const user = await prisma().user.findUniqueOrThrow({ where: { email } });
       expect(user.status).toBe('PENDING');
       expect(await prisma().emailVerification.count({ where: { userId: user.id } })).toBe(1);
@@ -644,7 +637,7 @@ describe('Segurança da API (e2e)', () => {
       const novo = await vapi().post('/api/auth/register').send(cadastro(`novo-${Date.now()}@teste.orbitplay.com`)).expect(201);
       const existente = await vapi().post('/api/auth/register').send(cadastro('player@orbitplay.com')).expect(201);
       expect(Object.keys(existente.body)).toEqual(Object.keys(novo.body));
-      expect(existente.body).toEqual({ email: 'player@orbitplay.com', verificationRequired: true });
+      expect(existente.body).toEqual({ email: 'player@orbitplay.com' });
       // A conta que já existia continua intacta.
       const conta = await prisma().user.findUniqueOrThrow({ where: { email: 'player@orbitplay.com' } });
       expect(conta.status).toBe('ACTIVE');

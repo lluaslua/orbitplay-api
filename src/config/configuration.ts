@@ -71,6 +71,9 @@ export default () => {
     if (ligadas.length && !problemas.length) {
       console.warn(`[segurança] Válvula(s) de escape ligada(s) em produção: ${ligadas.join(', ')}. Desligue se não forem mesmo necessárias.`);
     }
+    if (!process.env.SMTP_URL && !process.env.SMTP_HOST && !process.env.RESEND_API_KEY) {
+      problemas.push('Configure o e-mail (SMTP_URL, SMTP_HOST ou RESEND_API_KEY): sem ele ninguém confirma o cadastro nem recupera a senha.');
+    }
     if (problemas.length) throw new Error(`Configuração insegura para produção:\n - ${problemas.join('\n - ')}`);
   } else if (secret.length < 32) {
     console.warn('[segurança] JWT_SECRET com menos de 32 caracteres: aceitável só em desenvolvimento.');
@@ -98,8 +101,6 @@ export default () => {
       bcryptCost: Math.min(15, Math.max(10, inteiro('BCRYPT_COST', 12))),
       loginMaxFailures: inteiro('LOGIN_MAX_FAILURES', 5),
       loginLockMinutes: inteiro('LOGIN_LOCK_MINUTES', 15),
-      /** Cadastro só vale depois de confirmar o e-mail com um código (`EMAIL_VERIFICATION=true`). */
-      emailVerification: process.env.EMAIL_VERIFICATION === 'true',
     },
     rateLimit: {
       disabled: process.env.RATE_LIMIT_DISABLED === 'true',

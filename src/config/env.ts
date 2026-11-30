@@ -16,10 +16,20 @@ export function bcryptCost(): number {
 }
 
 /**
- * Servidor SMTP para os e-mails (`SMTP_URL`, ex.: `smtps://usuario%40gmail.com:SENHA_DE_APP@smtp.gmail.com:465`).
+ * Servidor SMTP para os e-mails (`SMTP_URL`, ex.: `smtps://usuario%40gmail.com:SENHA_DE_APP@smtp.gmail.com:465`, ou `SMTP_HOST`/`SMTP_PORT`/`SMTP_SECURE`/`SMTP_USER`/`SMTP_PASS`).
  * Tem prioridade sobre o Resend. O `@` do usuário vira `%40` dentro da URL.
  */
-export const smtpUrl = (): string => process.env.SMTP_URL ?? '';
+export function smtpUrl(): string {
+  if (process.env.SMTP_URL) return process.env.SMTP_URL;
+  // Forma em pedaços (SMTP_HOST, SMTP_PORT, SMTP_SECURE, SMTP_USER, SMTP_PASS): vira a mesma URL.
+  const host = process.env.SMTP_HOST;
+  if (!host) return '';
+  const seguro = process.env.SMTP_SECURE === 'true';
+  const credenciais = process.env.SMTP_USER
+    ? `${encodeURIComponent(process.env.SMTP_USER)}:${encodeURIComponent(process.env.SMTP_PASS ?? '')}@`
+    : '';
+  return `${seguro ? 'smtps' : 'smtp'}://${credenciais}${host}${process.env.SMTP_PORT ? `:${process.env.SMTP_PORT}` : ''}`;
+}
 
 /** Chave da API do Resend. Sem ela nenhum e-mail sai (em desenvolvimento ele aparece no log). */
 export const resendApiKey = (): string => process.env.RESEND_API_KEY ?? '';

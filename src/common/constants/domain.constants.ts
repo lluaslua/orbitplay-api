@@ -347,3 +347,9 @@ export const RESET_TOKEN_TTL_MINUTES = 60;
 
 /** Convite recusado porque o e-mail já tem conta em outro lugar: a mensagem não diz isso (auditoria M-03). */
 export const MENSAGEM_CONVITE_RECUSADO = 'Não foi possível enviar o convite para este e-mail.';
+
+/** Validade do código de 6 dígitos do cadastro ("O código expira em 10 minutos."). */
+export const EMAIL_CODE_TTL_MINUTES = 10;
+
+/** Tentativas erradas que um código aguenta antes de exigir um novo. */
+export const EMAIL_CODE_MAX_ATTEMPTS = 5;

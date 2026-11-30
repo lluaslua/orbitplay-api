@@ -1,6 +1,5 @@
 import {
   BadRequestException,
-  ConflictException,
   ForbiddenException,
   Injectable,
   NotFoundException,
@@ -12,11 +11,15 @@ import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto
 import { RateLimitStore, tooManyRequests } from '../../common/security/rate-limit.guard';
 import { SecurityLogService } from '../../common/security/security-log.service';
 import { TokenService } from '../../common/security/token.service';
-import { RESET_TOKEN_TTL_MINUTES } from '../../common/constants/domain.constants';
+import {
+  EMAIL_CODE_MAX_ATTEMPTS,
+  EMAIL_CODE_TTL_MINUTES,
+  RESET_TOKEN_TTL_MINUTES,
+} from '../../common/constants/domain.constants';
 import { ErrorCode } from '../../common/constants/error-codes';
 import type { JwtPayload, RequestUser } from '../../common/interfaces/jwt-payload.interface';
 import { MailService } from '../../common/mail/mail.service';
-import type { AuthSession, AuthUser, RegisterPending } from '../../contracts';
+import type { AuthSession, AuthUser, LoginResult, RegisterResult } from '../../contracts';
 import { PrismaService } from '../../prisma/prisma.service';
 import { hashPassword, needsRehash, UNUSABLE_PASSWORD_HASH, verifyPassword } from '../users/password';
 import { normalizeEmail, UsersService } from '../users/users.service';
@@ -25,7 +28,7 @@ import type { RecoverPasswordDto } from './dto/recover-password.dto';
 import type { RegisterDto } from './dto/register.dto';
 import type { ResendCodeDto } from './dto/resend-code.dto';
 import type { ResetPasswordDto } from './dto/reset-password.dto';
-import type { VerifyEmailDto } from './dto/verify-email.dto';
+import type { VerifyEmailDto, VerifyLoginDto } from './dto/verify-email.dto';
 
 /**
  * A conta só trava quando as falhas, somadas de todas as origens, passam disso vezes o limite por origem:
@@ -33,10 +36,11 @@ import type { VerifyEmailDto } from './dto/verify-email.dto';
  */
 const FATOR_BLOQUEIO_DA_CONTA = 4;
 
-/** Código de verificação do cadastro: validade, palpites por código e e-mails por hora, tudo por CONTA (auditoria M-02). */
-const CODIGO_VALE_MIN = 10;
-const CODIGO_MAX_TENTATIVAS = 5;
+/** Teto de e-mails com código por hora, por CONTA (auditoria M-02): reemitir não devolve as tentativas já gastas. */
 const CODIGO_MAX_EMAILS_POR_HORA = 5;
+
+/** Para que serve o código aberto: confirmar o cadastro ou o login com MFA. */
+type CodePurpose = 'SIGNUP' | 'LOGIN';
 
 @Injectable()
 export class AuthService {
@@ -55,12 +59,12 @@ export class AuthService {
    * RN-02). A aba escolhida não dá papel a ninguém: a sessão sai com o papel
    * da conta, e estúdio/jogador na aba errada é recusado (RN-03).
    */
-  async login({ email, password, role, remember }: LoginDto, ip = 'desconhecido'): Promise<AuthSession> {
+  async login({ email, password, role, remember }: LoginDto, ip = 'desconhecido'): Promise<LoginResult> {
     const maxFalhas = this.config.getOrThrow<number>('security.loginMaxFailures');
     const bloqueioMin = this.config.getOrThrow<number>('security.loginLockMinutes');
     const emailRef = SecurityLogService.emailRef(email);
     // O contador em memória vale também para e-mail inexistente: bloqueada ou não, a resposta é a mesma.
-    // Ele é por e-mail E origem: quem erra a senha de outra pessoa trava a si mesmo, não a vítima.
+    // Por e-mail E origem: quem erra a senha de outra pessoa trava a si mesmo, não a vítima.
     const chave = `login:${emailRef}:${ip}`;
     const user = await this.users.findByEmail(email);
 
@@ -84,6 +88,15 @@ export class AuthService {
     if (user.status === 'INACTIVE') {
       throw new ForbiddenException({ message: 'Esta conta está desativada.', code: ErrorCode.ACCOUNT_INACTIVE });
     }
+    if (user.status === 'PENDING' && user.passwordHash !== UNUSABLE_PASSWORD_HASH) {
+      // A senha confere, então é o dono do cadastro: um código novo e o app abre "Verifique seu e-mail".
+      await this.limits.clear(chave);
+      await this.issueEmailCode(user.id, user.email, 'SIGNUP');
+      throw new ForbiddenException({
+        message: 'Confirme seu e-mail para entrar. Enviamos um novo código.',
+        code: ErrorCode.EMAIL_NOT_VERIFIED,
+      });
+    }
     if (user.status === 'PENDING') {
       throw new ForbiddenException({
         message: 'Defina sua senha pelo link do convite antes de entrar.',
@@ -101,15 +114,31 @@ export class AuthService {
 
     await this.limits.clear(chave);
     // "Último acesso" da tabela de Gerenciamento de acessos; acerto zera as falhas e, se o hash é antigo, refaz.
+    // Com MFA, o último acesso só conta quando o código confere (`verifyLogin`).
     await this.prisma.user.update({
       where: { id: user.id },
       data: {
-        lastLoginAt: new Date(),
+        lastLoginAt: user.mfaEnabled ? undefined : new Date(),
         failedLoginCount: 0,
         lockedUntil: null,
         ...(needsRehash(user.passwordHash) ? { passwordHash: await hashPassword(password) } : {}),
       },
     });
+
+    if (user.mfaEnabled) {
+      await this.issueEmailCode(user.id, user.email, 'LOGIN');
+      return { mfaRequired: true, email: user.email };
+    }
+    return this.issueSession(user.id, user.role, remember ?? false);
+  }
+
+  /** Segundo passo do login com "MFA por E-mail". */
+  async verifyLogin({ email, code, remember }: VerifyLoginDto): Promise<AuthSession> {
+    const user = await this.consumeCode(email, code, 'LOGIN');
+    if (user.status !== 'ACTIVE') {
+      throw new ForbiddenException({ message: 'Esta conta está desativada.', code: ErrorCode.ACCOUNT_INACTIVE });
+    }
+    await this.prisma.user.update({ where: { id: user.id }, data: { lastLoginAt: new Date() } });
     return this.issueSession(user.id, user.role, remember ?? false);
   }
 
@@ -151,27 +180,27 @@ export class AuthService {
     return conta;
   }
 
-  /** "Criar nova conta": estúdio nasce com a organização e permissão de gestão (Tela 01, RN-05). */
-  async register(dto: RegisterDto): Promise<AuthSession | RegisterPending> {
+  /**
+   * "Criar conta": estúdio nasce com a organização e permissão de gestão (Tela 01, RN-05).
+   * A conta nasce PENDING e só entra depois do código do e-mail (`verifyEmail`).
+   */
+  async register(dto: RegisterDto): Promise<RegisterResult> {
     const email = normalizeEmail(dto.email);
-    const verificar = this.config.get<boolean>('security.emailVerification') === true;
     if (await this.prisma.user.findUnique({ where: { email }, select: { id: true } })) {
-      if (verificar) {
-        // Resposta idêntica à de um cadastro novo (M-03): quem já tem conta recebe um aviso por e-mail, e quem pergunta não descobre nada.
-        await hashPassword(dto.password); // mesmo custo de tempo de um cadastro novo
-        void this.mail
-          .send(email, 'Tentativa de cadastro', 'Alguém tentou criar uma conta com o seu e-mail. Se foi você, use "Esqueci a senha" na tela de entrada.')
-          .catch(() => undefined);
-        return { email, verificationRequired: true };
-      }
-      throw new ConflictException({
-        message: 'Já existe uma conta com este e-mail.',
-        code: ErrorCode.EMAIL_TAKEN,
-        fields: { email: 'Já existe uma conta com este e-mail.' },
-      });
+      // Resposta idêntica à de um cadastro novo (M-03): quem já tem conta recebe um aviso por e-mail, e quem pergunta não descobre nada.
+      await hashPassword(dto.password); // mesmo custo de tempo de um cadastro novo
+      void this.mail
+        .send(email, 'Tentativa de cadastro', 'Alguém tentou criar uma conta com o seu e-mail. Se foi você, use "Esqueci a senha" na tela de entrada.')
+        .catch(() => undefined);
+      return { email };
     }
 
     const passwordHash = await hashPassword(dto.password);
+    const conta = {
+      status: 'PENDING' as const,
+      termsAcceptedAt: new Date(),
+      marketingOptIn: dto.marketingOptIn ?? false,
+    };
     const user = await this.prisma.$transaction(async (tx) => {
       if (dto.role === 'STUDIO') {
         const studio = await tx.studio.create({
@@ -183,10 +212,11 @@ export class AuthService {
             email,
             passwordHash,
             role: 'STUDIO',
-            status: verificar ? 'PENDING' : undefined,
             studioId: studio.id,
             studioPermission: 'MANAGE',
-            lastLoginAt: new Date(),
+            birthDate: dto.birthDate ? new Date(dto.birthDate) : undefined,
+            location: dto.location,
+            ...conta,
           },
         });
       }
@@ -197,8 +227,7 @@ export class AuthService {
           email,
           passwordHash,
           role: 'PLAYER',
-          status: verificar ? 'PENDING' : undefined,
-          lastLoginAt: new Date(),
+          ...conta,
           player: {
             create: {
               birthDate: dto.birthDate ? new Date(dto.birthDate) : undefined,
@@ -211,64 +240,95 @@ export class AuthService {
       });
     });
 
-    if (verificar) {
-      await this.issueEmailCode(user.id, email).catch(() => this.log.event('verification_mail_failed', { userId: user.id }));
-      return { email, verificationRequired: true };
-    }
+    // A conta já existe: se o e-mail falhar, a pessoa segue para "Verifique seu e-mail" e usa
+    // "Reenviar código". Responder erro aqui faria a nova tentativa de cadastro dar EMAIL_TAKEN.
+    await this.issueEmailCode(user.id, user.email, 'SIGNUP').catch(() =>
+      this.log.event('signup_mail_failed', { userId: user.id }),
+    );
+    return { email: user.email };
+  }
+
+  /** "Verificar e-mail": o código certo e dentro do prazo ativa a conta e já entra. */
+  async verifyEmail({ email, code }: VerifyEmailDto): Promise<AuthSession> {
+    const user = await this.consumeCode(email, code, 'SIGNUP');
+    await this.prisma.user.update({ where: { id: user.id }, data: { status: 'ACTIVE', lastLoginAt: new Date() } });
     return this.issueSession(user.id, user.role, false);
   }
 
-  /** Confirma o e-mail do cadastro: a conta PENDING vira ACTIVE e já sai logada. */
-  async verifyEmail({ email, code }: VerifyEmailDto): Promise<AuthSession> {
-    const invalido = new BadRequestException({ message: 'Código inválido ou expirado.', code: ErrorCode.INVALID_CODE });
+  /**
+   * "Reenviar código", do cadastro ou do login com MFA. A resposta é a mesma
+   * com ou sem código aberto, para não revelar e-mails.
+   */
+  async resendCode({ email }: ResendCodeDto): Promise<{ message: string }> {
     const user = await this.users.findByEmail(email);
-    if (!user || user.status !== 'PENDING') throw invalido;
+    const aberto = user
+      ? await this.prisma.emailVerification.findUnique({ where: { userId: user.id }, select: { purpose: true } })
+      : null;
+    // Convite da Central também é PENDING, mas a senha dele é inutilizável: só reenvia a quem se cadastrou.
+    // (O código vencido é apagado pela limpeza horária, então não dá para exigir que o registro exista.)
+    const cadastroPendente = user?.status === 'PENDING' && user.passwordHash !== UNUSABLE_PASSWORD_HASH;
+    const loginComMfa = aberto?.purpose === 'LOGIN' && user?.status === 'ACTIVE';
+    if (user && (cadastroPendente || loginComMfa)) {
+      // O teto de e-mails por hora vale por conta, mas a resposta é a mesma para qualquer e-mail.
+      await this.issueEmailCode(user.id, user.email, cadastroPendente ? 'SIGNUP' : 'LOGIN').catch(() => undefined);
+    }
+    return { message: `Se houver um código aguardando confirmação para ${email}, enviamos um novo.` };
+  }
+
+  /**
+   * Confere o código de 6 dígitos e o consome. Errado conta tentativa; vencido,
+   * sem tentativas ou de outro propósito recebe a mesma resposta.
+   */
+  private async consumeCode(email: string, code: string, purpose: CodePurpose) {
+    const user = await this.users.findByEmail(email);
+    const registro = user
+      ? await this.prisma.emailVerification.findUnique({ where: { userId: user.id } })
+      : null;
+    const invalido = new BadRequestException({
+      message: 'Código inválido ou expirado. Confira o e-mail ou peça um novo código.',
+      code: ErrorCode.INVALID_VERIFICATION_CODE,
+      fields: { code: 'Código inválido ou expirado.' },
+    });
+
+    if (!user || !registro || registro.purpose !== purpose) throw invalido;
     // Gasta a tentativa ANTES de comparar e de forma atômica: rajadas paralelas não passam do teto.
     const { count } = await this.prisma.emailVerification.updateMany({
-      where: { userId: user.id, expiresAt: { gt: new Date() }, attempts: { lt: CODIGO_MAX_TENTATIVAS } },
+      where: { userId: user.id, expiresAt: { gt: new Date() }, attempts: { lt: EMAIL_CODE_MAX_ATTEMPTS } },
       data: { attempts: { increment: 1 } },
     });
     if (count === 0) throw invalido;
-    const registro = await this.prisma.emailVerification.findUnique({ where: { userId: user.id } });
-    const esperado = Buffer.from(registro?.codeHash ?? '', 'hex');
+    const esperado = Buffer.from(registro.codeHash, 'hex');
     const recebido = Buffer.from(hashToken(code), 'hex');
-    if (!registro || esperado.length !== recebido.length || !timingSafeEqual(esperado, recebido)) {
-      this.log.event('email_code_failed', { userId: user.id });
+    if (esperado.length !== recebido.length || !timingSafeEqual(esperado, recebido)) {
+      this.log.event('email_code_failed', { userId: user.id, purpose });
       throw invalido;
     }
-    await this.prisma.$transaction([
-      this.prisma.emailVerification.delete({ where: { userId: user.id } }),
-      this.prisma.user.update({ where: { id: user.id }, data: { status: 'ACTIVE', lastLoginAt: new Date() } }),
-    ]);
-    return this.issueSession(user.id, user.role, false);
+
+    await this.prisma.emailVerification.delete({ where: { userId: user.id } });
+    return user;
   }
 
-  /** Reenvio do código. A resposta é a mesma para qualquer e-mail; o teto de e-mails por hora vale por conta. */
-  async resendCode({ email }: ResendCodeDto): Promise<{ message: string }> {
-    const user = await this.users.findByEmail(email);
-    // Convite da Central também é PENDING, mas a senha dele é inutilizável: só reenvia a quem se cadastrou.
-    // (O código vencido é apagado pela limpeza horária, então não dá para exigir que o registro exista.)
-    if (user?.status === 'PENDING' && user.passwordHash !== UNUSABLE_PASSWORD_HASH) {
-      await this.issueEmailCode(user.id, user.email).catch(() => undefined);
-    }
-    return { message: `Se existir um cadastro aguardando confirmação para ${email}, enviaremos um novo código.` };
-  }
-
-  /** Gera o código, guarda só o hash e manda por e-mail. Reemitir herda as tentativas já gastas na janela de 1 h. */
-  private async issueEmailCode(userId: string, email: string): Promise<void> {
+  /** Gera o código de 6 dígitos (o novo substitui o anterior) e manda por e-mail. */
+  private async issueEmailCode(userId: string, email: string, purpose: CodePurpose): Promise<void> {
+    // Reemitir herda as tentativas já gastas na janela de 1 h e respeita o teto de e-mails por conta (M-02).
     const atual = await this.prisma.emailVerification.findUnique({ where: { userId } });
     const janelaNova = !atual || Date.now() - atual.windowStart.getTime() > 3_600_000;
     if (!janelaNova && atual.issuedCount >= CODIGO_MAX_EMAILS_POR_HORA) throw tooManyRequests(3600);
-    const code = String(randomInt(0, 1_000_000)).padStart(6, '0');
+    const code = randomInt(0, 1_000_000).toString().padStart(6, '0');
     const dados = {
+      purpose,
       codeHash: hashToken(code),
-      expiresAt: new Date(Date.now() + CODIGO_VALE_MIN * 60_000),
-      attempts: janelaNova ? 0 : atual.attempts,
+      expiresAt: new Date(Date.now() + EMAIL_CODE_TTL_MINUTES * 60_000),
+      attempts: janelaNova || atual.purpose !== purpose ? 0 : atual.attempts,
       issuedCount: janelaNova ? 1 : atual.issuedCount + 1,
       windowStart: janelaNova ? new Date() : atual.windowStart,
     };
     await this.prisma.emailVerification.upsert({ where: { userId }, create: { userId, ...dados }, update: dados });
-    await this.mail.send(email, 'Confirme seu e-mail', `Seu código de verificação é ${code}. Ele vale ${CODIGO_VALE_MIN} minutos.`);
+    await this.mail.send(
+      email,
+      'Seu código de verificação do OrbitPlay',
+      `Seu código é ${code}. Ele expira em ${EMAIL_CODE_TTL_MINUTES} minutos.`,
+    );
   }
 
   /**
