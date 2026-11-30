@@ -11,12 +11,16 @@ services:
         value: staging
       - key: ALLOW_SANDBOX_PAYMENTS
         value: "true"
+      # O app desktop manda a origem app://orbitplay. O "null" (e ALLOW_NULL_ORIGIN) só serve ao instalador
+      # antigo, que rodava em file://: depois de todos atualizarem, deixe só app://orbitplay e apague o ALLOW_NULL_ORIGIN.
       - key: ALLOW_NULL_ORIGIN
         value: "true"
       - key: CORS_ORIGINS
-        value: "null"
+        value: "app://orbitplay,null"
+      # Sem SMTP_URL a API não envia e-mail: a confirmação de cadastro fica desligada. Para ligar, crie
+      # SMTP_URL e MAIL_FROM no painel e troque para "true" (ver DEPLOY-GRATIS.md).
       - key: EMAIL_VERIFICATION
-        value: "true"
+        value: "false"
       - key: BUILD_MAX_SIZE_MB
         value: "50"
       - key: STORAGE_DRIVER
@@ -42,8 +46,4 @@ services:
       - key: S3_SECRET_ACCESS_KEY
         sync: false
       - key: S3_PUBLIC_URL
-        sync: false
-      - key: SMTP_URL
-        sync: false
-      - key: MAIL_FROM
         sync: false
