@@ -22,6 +22,9 @@ import { RankingQueryDto, UpdatePlayerProfileDto } from './dto/player-profile.dt
 import { SessionLookupDto } from './dto/session-lookup.dto';
 import { SubmitSessionDto } from './dto/submit-session.dto';
 import { ParticipationService } from './participation.service';
+import { PlayerGameService } from './player-game.service';
+import { PlayerRankingService } from './player-ranking.service';
+import { PlayerSessionReviewService } from './player-session-review.service';
 import { PlayerService } from './player.service';
 
 /** Tudo o que só o tester vê. O jogador é sempre o do token — nenhuma rota recebe playerId. */
@@ -30,6 +33,9 @@ import { PlayerService } from './player.service';
 export class PlayerController {
   constructor(
     private readonly player: PlayerService,
+    private readonly rankings: PlayerRankingService,
+    private readonly jogos: PlayerGameService,
+    private readonly revisao: PlayerSessionReviewService,
     private readonly participations: ParticipationService,
   ) {}
 
@@ -50,7 +56,7 @@ export class PlayerController {
   /** Card "Missões e Ranking": `?period=week|month|all`. */
   @Get('ranking')
   ranking(@CurrentUser() user: RequestUser, @Query() { period }: RankingQueryDto): Promise<PlayerRanking> {
-    return this.player.getRanking(user.id, period ?? 'week');
+    return this.rankings.getRanking(user.id, period ?? 'week');
   }
 
   @Patch('profile')
@@ -80,27 +86,27 @@ export class PlayerController {
     @Param('gameId') gameId: string,
     @Headers(CLIENT_PLATFORM_HEADER) platform?: string,
   ): Promise<PlayerGameTest[]> {
-    return this.player.listGameTests(user.id, gameId, clientPlatform(platform));
+    return this.jogos.listGameTests(user.id, gameId, clientPlatform(platform));
   }
 
   @Get('games/:gameId/achievements')
   gameAchievements(@CurrentUser() user: RequestUser, @Param('gameId') gameId: string): Promise<GameAchievement[]> {
-    return this.player.listGameAchievements(user.id, gameId);
+    return this.jogos.listGameAchievements(user.id, gameId);
   }
 
   @Get('games/:gameId/history')
   gameHistory(@CurrentUser() user: RequestUser, @Param('gameId') gameId: string): Promise<PlayerGameHistory[]> {
-    return this.player.listGameHistory(user.id, gameId);
+    return this.jogos.listGameHistory(user.id, gameId);
   }
 
   @Get('session-review')
   sessionReview(@CurrentUser() user: RequestUser, @Query() { testId }: SessionLookupDto): Promise<PlayerSessionReview> {
-    return this.player.getSessionReview(user.id, testId);
+    return this.revisao.getSessionReview(user.id, testId);
   }
 
   @Get('session-outcome')
   sessionOutcome(@CurrentUser() user: RequestUser, @Query() { testId }: SessionLookupDto): Promise<SessionOutcome> {
-    return this.player.getSessionOutcome(user.id, testId);
+    return this.revisao.getSessionOutcome(user.id, testId);
   }
 
   @RateLimit({ limit: 20, windowMs: 60_000, by: 'user' })

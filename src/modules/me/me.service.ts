@@ -1,11 +1,13 @@
 import { BadRequestException, ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
 import { rm } from 'node:fs/promises';
 import { ErrorCode } from '../../common/constants/error-codes';
+import { MailService } from '../../common/mail/mail.service';
 import type { RequestUser } from '../../common/interfaces/jwt-payload.interface';
 import { StorageService } from '../../common/storage/storage.service';
 import { IMAGE_TYPES } from '../../common/storage/upload-filters';
 import type { AuthSession, AuthUser } from '../../contracts';
 import { PrismaService } from '../../prisma/prisma.service';
+import { AuditService } from '../audit/audit.service';
 import { AuthService } from '../auth/auth.service';
 import { hashPassword, verifyPassword } from '../users/password';
 import { UsersService } from '../users/users.service';
@@ -19,6 +21,8 @@ export class MeService {
     private readonly users: UsersService,
     private readonly auth: AuthService,
     private readonly storage: StorageService,
+    private readonly mail: MailService,
+    private readonly audit: AuditService,
   ) {}
 
   /**
@@ -36,6 +40,9 @@ export class MeService {
       });
     }
 
+    // Ligar ou desligar o MFA é a mudança mais sensível da conta: com um token roubado dá para desligar sem a senha,
+    // então o dono sempre recebe um aviso por e-mail e a ação fica na auditoria (M-05).
+    const antesMfa = dto.mfaEnabled === undefined ? null : (await this.prisma.user.findUnique({ where: { id: user.id }, select: { mfaEnabled: true, email: true } }));
     const birthDate = dto.birthDate ? new Date(dto.birthDate) : undefined;
     await this.prisma.$transaction(async (tx) => {
       await tx.user.update({
@@ -58,6 +65,18 @@ export class MeService {
         });
       }
     });
+    if (antesMfa && dto.mfaEnabled !== undefined && antesMfa.mfaEnabled !== dto.mfaEnabled) {
+      await this.audit.record({ actorId: user.id, action: dto.mfaEnabled ? 'mfa.enabled' : 'mfa.disabled', targetType: 'user', targetId: user.id, data: {} });
+      void this.mail
+        .send(
+          antesMfa.email,
+          'Verificação em duas etapas alterada',
+          dto.mfaEnabled
+            ? 'A verificação em duas etapas (MFA por e-mail) foi ativada na sua conta OrbitPlay.'
+            : 'A verificação em duas etapas (MFA por e-mail) foi DESATIVADA na sua conta OrbitPlay. Se não foi você, troque a senha agora e peça "Esqueci a senha" para encerrar as outras sessões.',
+        )
+        .catch(() => undefined);
+    }
     return this.current(user.id);
   }
 
@@ -65,7 +84,9 @@ export class MeService {
     try {
       const key = `avatars/${user.id}-${Date.now()}${IMAGE_TYPES[file.mimetype]}`;
       await this.storage.store(file.path, key, 'public');
+      const antes = await this.prisma.user.findUnique({ where: { id: user.id }, select: { avatarUrl: true } });
       await this.prisma.user.update({ where: { id: user.id }, data: { avatarUrl: this.storage.publicUrl(key) } });
+      await this.storage.removeByUrl(antes?.avatarUrl);
     } finally {
       await rm(file.path, { force: true });
     }

@@ -8,6 +8,7 @@ import { GameAccessService } from '../../common/access/game-access.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditService } from '../audit/audit.service';
 import { hashPassword, UNUSABLE_PASSWORD_HASH } from '../users/password';
+import { MENSAGEM_CONVITE_RECUSADO } from '../../common/constants/domain.constants';
 import { normalizeEmail } from '../users/users.service';
 import type {
   AccessGroupDto,
@@ -16,6 +17,7 @@ import type {
   UpdateAccessGroupDto,
   UpdateAccessUserDto,
 } from './dto/studio-access.dto';
+import { TeamGroupsService } from './team-groups.service';
 import { TeamService } from './team.service';
 
 /** Os dois poderes de equipe que a tabela mostra como colunas. */
@@ -48,6 +50,7 @@ export class StudioAccessService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly team: TeamService,
+    private readonly groups: TeamGroupsService,
     private readonly audit: AuditService,
     private readonly gameAccess: GameAccessService,
   ) {}
@@ -83,14 +86,18 @@ export class StudioAccessService {
     const existente = await this.prisma.user.findUnique({ where: { email }, select: { studioId: true, removedFromStudioAt: true } });
     if (existente) {
       const daEquipe = existente.studioId === studioIdOf(user) && !existente.removedFromStudioAt;
+      // Quem é da própria equipe o gestor já conhece; para qualquer outra conta a resposta não confirma que ela existe (M-03).
+      const mensagem = daEquipe ? 'Este e-mail já tem acesso ao estúdio.' : MENSAGEM_CONVITE_RECUSADO;
       throw new ConflictException({
-        message: daEquipe ? 'Este e-mail já tem acesso ao estúdio.' : 'Já existe uma conta com este e-mail.',
-        code: ErrorCode.EMAIL_TAKEN,
-        fields: { email: daEquipe ? 'Este e-mail já tem acesso ao estúdio.' : 'Já existe uma conta com este e-mail.' },
+        message: mensagem,
+        code: daEquipe ? ErrorCode.EMAIL_TAKEN : ErrorCode.INVITE_NOT_POSSIBLE,
+        fields: { email: mensagem },
       });
     }
 
-    const membro = await this.team.inviteMember(user, { name: email.split('@')[0], email, permission: 'EDIT' });
+    // Quem convida nunca cria uma conta com mais poder que a sua: VIEW só convida VIEW.
+    const permission = user.studioPermission === 'VIEW' ? 'VIEW' : 'EDIT';
+    const membro = await this.team.inviteMember(user, { name: email.split('@')[0], email, permission });
     return this.userOf(studioIdOf(user), membro.id);
   }
 
@@ -115,6 +122,7 @@ export class StudioAccessService {
       await this.assertPower(user, 'MANAGE_USERS');
       if (alvo.id === user.id) throw semPoder('Você não pode suspender a própria conta.');
       if (admin) throw adminProtegido('O administrador do estúdio não pode ser suspenso.');
+      await this.assertNoEscalation(user, alvo);
       if (dto.status === 'INACTIVE') {
         data.status = 'INACTIVE';
         data.sessionsValidAfter = new Date();
@@ -180,14 +188,18 @@ export class StudioAccessService {
 
   async createGroup(user: RequestUser, dto: AccessGroupDto): Promise<AccessGroup> {
     await this.assertPower(user, 'MANAGE_USERS');
-    const grupo = await this.team.createGroup(user, { name: dto.name, memberIds: dto.memberIds ?? [] });
+    if (user.studioPermission !== 'MANAGE' && dto.memberIds?.includes(user.id)) {
+      throw semPoder('Você não pode se adicionar a um grupo: peça ao administrador do estúdio.');
+    }
+    const grupo = await this.groups.createGroup(user, { name: dto.name, memberIds: dto.memberIds ?? [] });
     return this.groupOf(grupo.id);
   }
 
   async updateGroup(user: RequestUser, id: string, dto: UpdateAccessGroupDto): Promise<AccessGroup> {
     await this.assertPower(user, 'MANAGE_USERS');
-    if (dto.name !== undefined) await this.team.updateGroup(user, id, { name: dto.name });
-    if (dto.memberIds) await this.team.setGroupMembers(user, id, dto.memberIds);
+    if (dto.memberIds) await this.assertMayEditGroupMembers(user, id, dto.memberIds);
+    if (dto.name !== undefined) await this.groups.updateGroup(user, id, { name: dto.name });
+    if (dto.memberIds) await this.groups.setGroupMembers(user, id, dto.memberIds);
     if (dto.name === undefined && !dto.memberIds) {
       const existe = await this.prisma.studioGroup.findFirst({ where: { id, studioId: studioIdOf(user) }, select: { id: true } });
       if (!existe) throw new NotFoundException({ message: 'Grupo não encontrado.' });
@@ -197,7 +209,7 @@ export class StudioAccessService {
 
   async removeGroup(user: RequestUser, id: string): Promise<{ id: string }> {
     await this.assertPower(user, 'MANAGE_USERS');
-    await this.team.removeGroup(user, id);
+    await this.groups.removeGroup(user, id);
     return { id };
   }
 
@@ -230,12 +242,36 @@ export class StudioAccessService {
 
     const jogos = await this.prisma.game.findMany({ where: { studioId: studioIdOf(actor) }, select: { id: true } });
     const comoAlvo: RequestUser = { id: alvo.id, role: 'STUDIO', studioId: alvo.studioId, studioPermission: alvo.studioPermission };
-    for (const { id } of jogos) {
-      const [deles, meus] = await Promise.all([
-        this.gameAccess.permissionsOf(comoAlvo, id),
-        this.gameAccess.permissionsOf(actor, id),
-      ]);
-      if (deles.some((p) => !meus.includes(p))) throw negar();
+    const ids = jogos.map((j) => j.id);
+    const [deles, meus] = await Promise.all([
+      this.gameAccess.permissionsForGames(comoAlvo, ids),
+      this.gameAccess.permissionsForGames(actor, ids),
+    ]);
+    for (const id of ids) {
+      if (deles.get(id)!.some((p) => !meus.get(id)!.includes(p))) throw negar();
+    }
+  }
+
+  /**
+   * Fora do ADM, ninguém entra num grupo por conta própria e só mexe em grupo
+   * cujas permissões de jogo já tem — o grupo soma permissões a quem é membro.
+   */
+  private async assertMayEditGroupMembers(actor: RequestUser, groupId: string, memberIds: string[]): Promise<void> {
+    if (actor.studioPermission === 'MANAGE') return;
+    const atuais = await this.prisma.studioGroupMember.findMany({ where: { groupId }, select: { userId: true } });
+    const jaEra = new Set(atuais.map((m) => m.userId));
+    if (memberIds.includes(actor.id) && !jaEra.has(actor.id)) {
+      throw semPoder('Você não pode se adicionar a um grupo: peça ao administrador do estúdio.');
+    }
+    const acessos = await this.prisma.gameAccess.findMany({
+      where: { groupId, game: { studioId: studioIdOf(actor) } },
+      select: { gameId: true, permissions: true },
+    });
+    for (const { gameId, permissions } of acessos) {
+      const minhas = await this.gameAccess.permissionsOf(actor, gameId);
+      if ((permissions as string[]).some((p) => !(minhas as string[]).includes(p))) {
+        throw semPoder('Este grupo tem permissões que a sua conta não tem: peça ao administrador do estúdio.');
+      }
     }
   }
 

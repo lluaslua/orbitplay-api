@@ -21,6 +21,7 @@ import { TokenService } from '../../common/security/token.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import type { CreatePluginKeyDto, PluginConfigDto, TelemetryEventDto } from './dto/plugin.dto';
 import { hashPluginCode, TELEMETRY_PURPOSE } from './plugin-auth.guards';
+import { toJson, jsonList } from '../../common/json';
 
 /** Validade do token de telemetria: uma sessão longa, com folga. */
 const TELEMETRY_TTL_SEGUNDOS = 6 * 3600;
@@ -102,8 +103,8 @@ export class PluginService {
   async saveConfig(gameId: string, dto: PluginConfigDto): Promise<PluginConfig> {
     const dados = {
       sdkVersion: dto.sdkVersion ?? null,
-      maps: dto.maps as unknown as Prisma.InputJsonValue,
-      triggers: dto.triggers as unknown as Prisma.InputJsonValue,
+      maps: toJson(dto.maps),
+      triggers: toJson(dto.triggers),
     };
     const config = await this.prisma.gamePluginConfig.upsert({
       where: { gameId },
@@ -148,6 +149,7 @@ export class PluginService {
         atSecond: evento.atSecond,
         type: evento.type,
         label: evento.label,
+        source: 'PLUGIN',
         detail: evento.detail ?? (evento.cause ? causaLegivel(evento.cause) : undefined),
         payload: semVazios({ value: evento.value, x: evento.x, y: evento.y, z: evento.z, cause: evento.cause }),
       })),
@@ -161,8 +163,8 @@ export class PluginService {
  * juntar com o que ela achou (`toDetections`).
  */
 export function configAsManifest(config: GamePluginConfig): Pick<PluginManifest, 'triggers' | 'heatmaps'> {
-  const triggers = config.triggers as unknown as PluginTriggerConfig[];
-  const maps = config.maps as unknown as PluginMapConfig[];
+  const triggers = jsonList<PluginTriggerConfig>(config.triggers);
+  const maps = jsonList<PluginMapConfig>(config.maps);
   return {
     triggers: triggers.map((t) => ({ name: t.name, varType: t.valueType, kind: LOGICA[t.logic] ?? t.logic })),
     heatmaps: maps.map((m) => ({ name: m.name, varType: 'Vector3.position', kind: m.targetObject || 'Vector3' })),
@@ -184,8 +186,8 @@ function toKeyInfo(chave: PluginKey): PluginKeyInfo {
 function toConfig(config: GamePluginConfig): PluginConfig {
   return {
     sdkVersion: config.sdkVersion,
-    maps: config.maps as unknown as PluginMapConfig[],
-    triggers: config.triggers as unknown as PluginTriggerConfig[],
+    maps: jsonList<PluginMapConfig>(config.maps),
+    triggers: jsonList<PluginTriggerConfig>(config.triggers),
     updatedAt: config.updatedAt.toISOString(),
   };
 }

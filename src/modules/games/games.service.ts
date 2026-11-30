@@ -21,32 +21,14 @@ import { pageArgs, type PaginationQueryDto } from '../../common/pagination/pagin
 import { StorageService } from '../../common/storage/storage.service';
 import { IMAGE_TYPES } from '../../common/storage/upload-filters';
 import { daysAgo } from '../../common/utils/dates';
-import { average, ratio, round, sum } from '../../common/utils/numbers';
-import type {
-  AgeRating,
-  CatalogTab,
-  DevelopmentStage,
-  Game,
-  GameAchievementConfig,
-  GameEngine,
-  GameMode,
-  GameOptions,
-  GameReviewRow,
-  GameSpecs,
-  GameStats,
-  Genre,
-  MyGameAccess,
-  Platform,
-  PublicGameCard,
-} from '../../contracts';
+import type { CatalogTab, Game, GameOptions, GameSpecs, MyGameAccess, PublicGameCard } from '../../contracts';
 import { PrismaService } from '../../prisma/prisma.service';
 import type { CreateGameDto } from './dto/create-game.dto';
-import type { GameAchievementDto, UpdateGameAchievementDto } from './dto/game-achievement.dto';
 import type { ListGamesQueryDto } from './dto/list-games-query.dto';
 import type { UpdateGameDto } from './dto/update-game.dto';
+import { jsonObject } from '../../common/json';
+import { GameStatsService, comEstudio } from './game-stats.service';
 
-const comEstudio = { studio: { select: { name: true } } } satisfies Prisma.GameInclude;
-type GameRow = Prisma.GameGetPayload<{ include: typeof comEstudio }>;
 
 export type ImageKind = 'banner' | 'thumbnail' | 'logo';
 
@@ -74,6 +56,7 @@ export class GamesService {
     private readonly prisma: PrismaService,
     private readonly storage: StorageService,
     private readonly access: GameAccessService,
+    private readonly stats: GameStatsService,
   ) {}
 
   /** As listas dos dropdowns do Novo jogo. */
@@ -100,7 +83,7 @@ export class GamesService {
       this.prisma.game.findMany({ where, include: comEstudio, orderBy: { updatedAt: 'desc' }, ...pageArgs(query) }),
       this.prisma.game.count({ where }),
     ]);
-    return { items: await this.toGames(rows), total };
+    return { items: await this.stats.toGames(rows), total };
   }
 
   /**
@@ -143,7 +126,7 @@ export class GamesService {
   async findOne(user: RequestUser, id: string): Promise<Game> {
     const row = await this.prisma.game.findFirst({ where: { id, ...(await this.visibleTo(user, 'detail')) }, include: comEstudio });
     if (!row) throw notFound();
-    const [game] = await this.toGames([row]);
+    const [game] = await this.stats.toGames([row]);
     return game;
   }
 
@@ -188,7 +171,7 @@ export class GamesService {
       },
       include: comEstudio,
     });
-    const [game] = await this.toGames([row]);
+    const [game] = await this.stats.toGames([row]);
     return game;
   }
 
@@ -213,9 +196,14 @@ export class GamesService {
         languages: dto.languages,
         trailerUrl: dto.trailerUrl,
         status: dto.status,
-        specs: dto.specs ? { ...(atual.specs as unknown as GameSpecs), ...dto.specs } : undefined,
+        specs: dto.specs ? { ...jsonObject<GameSpecs>(atual.specs, 'Game.specs'), ...dto.specs } : undefined,
       },
     });
+    // Imagem trocada: o arquivo antigo não fica órfão no disco.
+    for (const campo of ['bannerUrl', 'thumbnailUrl', 'logoUrl'] as const) {
+      const nova = imagens[campo];
+      if (nova && nova !== atual[campo]) await this.storage.removeByUrl(atual[campo]);
+    }
     return this.findOne(user, id);
   }
 
@@ -227,7 +215,9 @@ export class GamesService {
       await this.storage.store(file.path, key, 'public');
       const url = this.storage.publicUrl(key);
       const campo: Record<ImageKind, keyof Prisma.GameUpdateInput> = { banner: 'bannerUrl', thumbnail: 'thumbnailUrl', logo: 'logoUrl' };
+      const antes = await this.prisma.game.findUnique({ where: { id }, select: { bannerUrl: true, thumbnailUrl: true, logoUrl: true } });
       await this.prisma.game.update({ where: { id }, data: { [campo[kind]]: url } });
+      await this.storage.removeByUrl(antes?.[campo[kind] as 'bannerUrl' | 'thumbnailUrl' | 'logoUrl']);
     } finally {
       // Se o arquivo não foi movido, sai da pasta temporária.
       await rm(file.path, { force: true });
@@ -344,192 +334,6 @@ export class GamesService {
     return { gameId: id, permissions: await this.access.permissionsOf(user, id) };
   }
 
-  /** Aba "Avaliações" do jogo (Figma `312:7015`): as sessões de todos os testes. */
-  async reviews(user: RequestUser, id: string, query: PaginationQueryDto): Promise<{ items: GameReviewRow[]; total: number }> {
-    await this.access.assert(user, id, 'VIEW_REPORTS');
-    const where: Prisma.SessionWhereInput = { participation: { playtest: { gameId: id }, status: { not: 'REJECTED' } } };
-    const [rows, total] = await Promise.all([
-      this.prisma.session.findMany({
-        where,
-        include: { participation: { select: { playtestId: true, player: { select: { name: true } }, playtest: { select: { title: true } } } } },
-        orderBy: { submittedAt: 'desc' },
-        ...pageArgs(query),
-      }),
-      this.prisma.session.count({ where }),
-    ]);
-
-    return {
-      total,
-      items: rows.map((s) => {
-        const textos = Object.values(s.answers as Record<string, unknown>).filter((v): v is string => typeof v === 'string' && !!v.trim());
-        return {
-          sessionId: s.id,
-          testId: s.participation.playtestId,
-          testTitle: s.participation.playtest.title,
-          playerName: s.participation.player.name,
-          date: s.submittedAt.toISOString(),
-          overallRating: s.overallRating,
-          feedbackQuality: s.feedbackQuality,
-          bugsFound: s.bugsFound,
-          comment: textos.sort((a, b) => b.length - a.length)[0] ?? null,
-        };
-      }),
-    };
-  }
-
-  // --- Conquistas do jogo (aba "Conquistas" do estúdio) -----------------------
-
-  async listAchievements(user: RequestUser, gameId: string): Promise<GameAchievementConfig[]> {
-    await this.findOne(user, gameId);
-    const conquistas = await this.prisma.gameAchievement.findMany({
-      where: { OR: [{ gameId }, { gameId: null }] },
-      include: { _count: { select: { players: { where: { gameId } } } } },
-      orderBy: { position: 'asc' },
-    });
-    return conquistas.map(toAchievementConfig);
-  }
-
-  async createAchievement(user: RequestUser, gameId: string, dto: GameAchievementDto): Promise<GameAchievementConfig> {
-    await this.access.assert(user, gameId, 'EDIT_INFO');
-    const ultima = await this.prisma.gameAchievement.aggregate({ where: { gameId }, _max: { position: true } });
-    const criada = await this.prisma.gameAchievement.create({
-      data: {
-        gameId,
-        title: dto.title.trim(),
-        description: dto.description.trim(),
-        icon: dto.icon ?? 'conquista-padrao',
-        rule: dto.rule ?? null,
-        position: dto.position ?? (ultima._max.position ?? -1) + 1,
-      },
-      include: { _count: { select: { players: { where: { gameId } } } } },
-    });
-    return toAchievementConfig(criada);
-  }
-
-  async updateAchievement(user: RequestUser, gameId: string, achievementId: string, dto: UpdateGameAchievementDto): Promise<GameAchievementConfig> {
-    await this.access.assert(user, gameId, 'EDIT_INFO');
-    await this.achievementOf(gameId, achievementId);
-    const atualizada = await this.prisma.gameAchievement.update({
-      where: { id: achievementId },
-      data: { title: dto.title?.trim(), description: dto.description?.trim(), icon: dto.icon, rule: dto.rule, position: dto.position },
-      include: { _count: { select: { players: { where: { gameId } } } } },
-    });
-    return toAchievementConfig(atualizada);
-  }
-
-  async removeAchievement(user: RequestUser, gameId: string, achievementId: string): Promise<{ deleted: true }> {
-    await this.access.assert(user, gameId, 'EDIT_INFO');
-    await this.achievementOf(gameId, achievementId);
-    await this.prisma.$transaction([
-      this.prisma.playerGameAchievement.deleteMany({ where: { gameAchievementId: achievementId } }),
-      this.prisma.gameAchievement.delete({ where: { id: achievementId } }),
-    ]);
-    return { deleted: true };
-  }
-
-  /** As conquistas que valem para todos os jogos (`gameId` nulo) não se editam pelo jogo. */
-  private async achievementOf(gameId: string, achievementId: string) {
-    const conquista = await this.prisma.gameAchievement.findFirst({ where: { id: achievementId, gameId } });
-    if (!conquista) throw new NotFoundException({ message: 'Conquista não encontrada neste jogo.' });
-    return conquista;
-  }
-
-  /**
-   * Jogos no formato do contrato. As estatísticas saem dos testes, das
-   * participações e das sessões de cada jogo (Tela 03, RN-03) — três consultas
-   * para a lista inteira, não três por jogo.
-   */
-  async toGames(rows: GameRow[]): Promise<Game[]> {
-    if (!rows.length) return [];
-    const ids = rows.map((row) => row.id);
-
-    const [testes, participacoes, sessoes] = await Promise.all([
-      this.prisma.playtest.findMany({
-        where: { gameId: { in: ids } },
-        select: {
-          gameId: true,
-          status: true,
-          slots: true,
-          untilDisabled: true,
-          currentParticipants: true,
-          rewardPerSessionCents: true,
-          estimatedMinutes: true,
-          expiresAt: true,
-        },
-      }),
-      this.prisma.participation.findMany({
-        where: { playtest: { gameId: { in: ids } } },
-        select: { status: true, rewardStatus: true, playtest: { select: { gameId: true } } },
-      }),
-      this.prisma.session.findMany({
-        where: { participation: { playtest: { gameId: { in: ids } } } },
-        select: { overallRating: true, bugsFound: true, participation: { select: { playtest: { select: { gameId: true } } } } },
-      }),
-    ]);
-
-    return rows.map((row) => {
-      const doJogo = testes.filter((teste) => teste.gameId === row.id);
-      const abertos = doJogo.filter((teste) => teste.status === 'ACTIVE' || teste.status === 'FULL');
-      const suasParticipacoes = participacoes.filter((p) => p.playtest.gameId === row.id);
-      const suasSessoes = sessoes.filter((s) => s.participation.playtest.gameId === row.id);
-      const recompensas = abertos.map((teste) => teste.rewardPerSessionCents);
-      const prazos = abertos.flatMap((teste) => (teste.expiresAt ? [teste.expiresAt.getTime()] : []));
-
-      const stats: GameStats = {
-        activeTests: abertos.length,
-        completedTests: doJogo.filter((teste) => teste.status === 'FINISHED').length,
-        totalPlayers: sum(doJogo.map((teste) => teste.currentParticipants)),
-        averageRating: round(average(suasSessoes.flatMap((s) => (s.overallRating === null ? [] : [s.overallRating])))),
-        bugsReported: sum(suasSessoes.map((s) => s.bugsFound)),
-        pendingRewards: suasParticipacoes.filter((p) => p.status === 'PENDING_REVIEW' && p.rewardStatus === 'PENDING').length,
-        remainingRewardCents: sum(
-          abertos
-            .filter((teste) => !teste.untilDisabled)
-            .map((teste) => Math.max(teste.slots - teste.currentParticipants, 0) * teste.rewardPerSessionCents),
-        ),
-        playingNow: suasParticipacoes.filter((p) => p.status === 'IN_PROGRESS').length,
-        campaignProgress: round(
-          ratio(sum(abertos.map((teste) => teste.currentParticipants)), sum(abertos.map((teste) => teste.slots))),
-          2,
-        ),
-      };
-
-      return {
-        id: row.id,
-        studioId: row.studioId,
-        studioName: row.studio.name,
-        name: row.name,
-        tagline: row.tagline,
-        description: row.description,
-        shortDescription: row.shortDescription,
-        bannerUrl: row.bannerUrl,
-        thumbnailUrl: row.thumbnailUrl,
-        logoUrl: row.logoUrl,
-        trailerUrl: row.trailerUrl,
-        status: row.status,
-        genres: row.genres as Genre[],
-        subGenres: row.subGenres,
-        platforms: row.platforms as Platform[],
-        gameModes: row.gameModes as GameMode[],
-        engine: row.engine as GameEngine | null,
-        developmentStage: row.developmentStage as DevelopmentStage | null,
-        ageRating: row.ageRating as AgeRating | null,
-        languages: row.languages,
-        setupCompleted: row.setupCompletedAt !== null,
-        buildVersion: row.buildVersion,
-        minRewardCents: recompensas.length ? Math.min(...recompensas) : 0,
-        maxRewardCents: recompensas.length ? Math.max(...recompensas) : 0,
-        estimatedMinutes: row.estimatedMinutes || Math.round(average(abertos.map((teste) => teste.estimatedMinutes))),
-        stats,
-        endsAt: prazos.length ? new Date(Math.max(...prazos)).toISOString() : null,
-        isNew: row.isNew,
-        createdAt: row.createdAt.toISOString(),
-        updatedAt: row.updatedAt.toISOString(),
-        specs: row.specs as unknown as GameSpecs,
-      };
-    });
-  }
-
   /**
    * Abas de "Jogos disponíveis". As duas primeiras ordenam por número
    * calculado (jogadores, prêmio), então a ordem sai depois do cálculo.
@@ -552,7 +356,7 @@ export class GamesService {
       orderBy: { createdAt: 'desc' },
       take: 500,
     });
-    const games = await this.toGames(rows);
+    const games = await this.stats.toGames(rows);
     if (tab === 'POPULAR') games.sort((a, b) => b.stats.totalPlayers - a.stats.totalPlayers || b.stats.playingNow - a.stats.playingNow);
     if (tab === 'TOP_PAYING') games.sort((a, b) => b.maxRewardCents - a.maxRewardCents);
 
@@ -581,21 +385,6 @@ function buscaPor(search: string | undefined): Prisma.GameWhereInput {
       { studio: { name: { contains: termo, mode: 'insensitive' } } },
       { genres: { has: termo } },
     ],
-  };
-}
-
-function toAchievementConfig(
-  c: Prisma.GameAchievementGetPayload<{ include: { _count: { select: { players: true } } } }>,
-): GameAchievementConfig {
-  return {
-    id: c.id,
-    gameId: c.gameId,
-    title: c.title,
-    description: c.description,
-    icon: c.icon,
-    rule: c.rule,
-    position: c.position,
-    unlockedCount: c._count.players,
   };
 }
 

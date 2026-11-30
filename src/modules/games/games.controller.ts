@@ -29,6 +29,8 @@ import { CreateGameDto } from './dto/create-game.dto';
 import { GameAchievementDto, UpdateGameAchievementDto } from './dto/game-achievement.dto';
 import { ListGamesQueryDto } from './dto/list-games-query.dto';
 import { UpdateGameDto } from './dto/update-game.dto';
+import { GameAchievementsService } from './game-achievements.service';
+import { GameReviewsService } from './game-reviews.service';
 import { GamesService, type ImageKind } from './games.service';
 
 /** Capa 16:9, ícone quadrado e logo — os três uploads do passo "Mídias" (Figma `1187:8743`). */
@@ -37,7 +39,11 @@ const TIPOS_DE_IMAGEM = { banner: 'banner', thumbnail: 'thumbnail', logo: 'logo'
 /** A leitura vale para os dois perfis: o tester também abre a capa e os detalhes do jogo. */
 @Controller('games')
 export class GamesController {
-  constructor(private readonly games: GamesService) {}
+  constructor(
+    private readonly games: GamesService,
+    private readonly achievements: GameAchievementsService,
+    private readonly reviewsService: GameReviewsService,
+  ) {}
 
   @Get()
   async list(
@@ -122,7 +128,7 @@ export class GamesController {
     @Query() query: PaginationQueryDto,
     @Res({ passthrough: true }) response: Response,
   ): Promise<GameReviewRow[]> {
-    const { items, total } = await this.games.reviews(user, id, query);
+    const { items, total } = await this.reviewsService.list(user, id, query);
     setTotal(response, total);
     return items;
   }
@@ -130,7 +136,7 @@ export class GamesController {
   @Roles('STUDIO')
   @Get(':id/achievements')
   listAchievements(@CurrentUser() user: RequestUser, @Param('id') id: string): Promise<GameAchievementConfig[]> {
-    return this.games.listAchievements(user, id);
+    return this.achievements.list(user, id);
   }
 
   @Roles('STUDIO')
@@ -141,7 +147,7 @@ export class GamesController {
     @Param('id') id: string,
     @Body() dto: GameAchievementDto,
   ): Promise<GameAchievementConfig> {
-    return this.games.createAchievement(user, id, dto);
+    return this.achievements.create(user, id, dto);
   }
 
   @Roles('STUDIO')
@@ -153,7 +159,7 @@ export class GamesController {
     @Param('achievementId') achievementId: string,
     @Body() dto: UpdateGameAchievementDto,
   ): Promise<GameAchievementConfig> {
-    return this.games.updateAchievement(user, id, achievementId, dto);
+    return this.achievements.update(user, id, achievementId, dto);
   }
 
   @Roles('STUDIO')
@@ -164,6 +170,6 @@ export class GamesController {
     @Param('id') id: string,
     @Param('achievementId') achievementId: string,
   ): Promise<{ deleted: true }> {
-    return this.games.removeAchievement(user, id, achievementId);
+    return this.achievements.remove(user, id, achievementId);
   }
 }

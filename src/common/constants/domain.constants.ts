@@ -342,8 +342,17 @@ export const MIN_WITHDRAWAL_CENTS = 2000;
 /** Teto do que um jogador saca em 24 h, somando os saques que não foram recusados. */
 export const WITHDRAWAL_DAILY_LIMIT_CENTS = 100_000;
 
+/**
+ * Quanto tempo a recompensa de uma sessão ainda não avaliada fica fora do que o tester pode sacar (auditoria A-03).
+ * O saldo mostra o valor na hora; o saque só libera depois que o estúdio avalia a sessão ou passado este prazo.
+ */
+export const REWARD_HOLD_DAYS = 7;
+
 /** Validade do link de redefinição de senha. */
 export const RESET_TOKEN_TTL_MINUTES = 60;
+
+/** Convite recusado porque o e-mail já tem conta em outro lugar: a mensagem não diz isso (auditoria M-03). */
+export const MENSAGEM_CONVITE_RECUSADO = 'Não foi possível enviar o convite para este e-mail.';
 
 /** Validade do código de 6 dígitos do cadastro ("O código expira em 10 minutos."). */
 export const EMAIL_CODE_TTL_MINUTES = 10;

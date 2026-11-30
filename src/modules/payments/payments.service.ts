@@ -17,6 +17,7 @@ import { PlaytestsService } from '../playtests/playtests.service';
 import { PricingService } from '../pricing/pricing.service';
 import type { CheckoutDto } from './dto/checkout.dto';
 import { PAYMENT_GATEWAY, type ChargeResult, type PaymentGateway } from './payment-gateway';
+import { toJson, jsonList } from '../../common/json';
 
 @Injectable()
 export class PaymentsService {
@@ -76,7 +77,7 @@ export class PaymentsService {
         method,
         status: 'PENDING' as const,
         amountCents: budget.totalCents,
-        breakdown: breakdown as unknown as Prisma.InputJsonValue,
+        breakdown: toJson(breakdown),
         provider: this.gateway.name,
       };
       pedido = anterior
@@ -153,7 +154,7 @@ export class PaymentsService {
       gameName: pedido.playtest.game.name,
       studio: { name: pedido.studio.name, cnpj: pedido.studio.cnpj },
       method: pedido.method,
-      breakdown: pedido.breakdown as unknown as PriceLine[],
+      breakdown: jsonList<PriceLine>(pedido.breakdown),
       amountCents: pedido.amountCents,
       paidAt: pedido.paidAt.toISOString(),
     };
@@ -226,7 +227,7 @@ export function toOrder(pedido: Order): PaymentOrder {
     status: pedido.status,
     method: pedido.method,
     amountCents: pedido.amountCents,
-    breakdown: pedido.breakdown as unknown as PriceLine[],
+    breakdown: jsonList<PriceLine>(pedido.breakdown),
     instructions: pedido.instructions as Record<string, string> | null,
     failureReason: pedido.failureReason,
     createdAt: pedido.createdAt.toISOString(),

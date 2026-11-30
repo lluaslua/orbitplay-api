@@ -186,3 +186,9 @@ export interface ResetPasswordPayload {
   token: string;
   password: string;
 }
+
+/** Cadastro com verificação de e-mail ligada: a conta só entra depois do código. A resposta é a mesma para e-mail novo e já cadastrado. */
+export interface RegisterPending {
+  email: string;
+  verificationRequired: true;
+}

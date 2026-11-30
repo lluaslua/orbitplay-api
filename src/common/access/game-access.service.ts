@@ -46,6 +46,39 @@ export class GameAccessService {
   }
 
   /**
+   * `permissionsOf` para vários jogos de uma vez: duas consultas no total (e não
+   * uma por jogo), com a mesma regra resolvida em memória.
+   */
+  async permissionsForGames(user: RequestUser, gameIds: string[], client: Cliente = this.prisma): Promise<Map<string, GamePermission[]>> {
+    const resultado = new Map<string, GamePermission[]>();
+    if (user.role !== 'STUDIO' || !user.studioId || !user.studioPermission) {
+      for (const id of gameIds) resultado.set(id, []);
+      return resultado;
+    }
+    if (user.studioPermission === 'MANAGE') {
+      for (const id of gameIds) resultado.set(id, [...GAME_PERMISSIONS]);
+      return resultado;
+    }
+    const [entradas, grupos] = await Promise.all([
+      client.gameAccess.findMany({ where: { gameId: { in: gameIds } }, select: { gameId: true, userId: true, groupId: true, permissions: true } }),
+      client.studioGroupMember.findMany({ where: { userId: user.id }, select: { groupId: true } }),
+    ]);
+    const meusGrupos = new Set(grupos.map((g) => g.groupId));
+    for (const id of gameIds) {
+      const doJogo = entradas.filter((e) => e.gameId === id);
+      if (!doJogo.length) {
+        resultado.set(id, [...PELO_ESTUDIO[user.studioPermission]]);
+        continue;
+      }
+      const todas = new Set(
+        doJogo.filter((e) => e.userId === user.id || (e.groupId && meusGrupos.has(e.groupId))).flatMap((e) => e.permissions as GamePermission[]),
+      );
+      resultado.set(id, GAME_PERMISSIONS.filter((p) => todas.has(p)));
+    }
+    return resultado;
+  }
+
+  /**
    * Jogo do estúdio de quem pediu e com a permissão pedida. Jogo de outro
    * estúdio é 404 — nunca revela que existe; sem permissão, 403.
    */
@@ -107,16 +140,25 @@ export class GameAccessService {
   async usersWith(gameId: string, permission: GamePermission, client: Cliente = this.prisma): Promise<string[]> {
     const game = await client.game.findUnique({ where: { id: gameId }, select: { studioId: true } });
     if (!game) return [];
-    const membros = await client.user.findMany({
-      where: { studioId: game.studioId, role: 'STUDIO', status: 'ACTIVE' },
-      select: { id: true, role: true, studioId: true, studioPermission: true },
-    });
-    const com: string[] = [];
-    for (const membro of membros) {
-      const permissoes = await this.permissionsOf(membro, gameId, client);
-      if (permissoes.includes(permission)) com.push(membro.id);
-    }
-    return com;
+    // Duas consultas para o estúdio inteiro (e não uma por membro), a mesma regra de permissionsOf em memória.
+    const [membros, entradas] = await Promise.all([
+      client.user.findMany({
+        where: { studioId: game.studioId, role: 'STUDIO', status: 'ACTIVE' },
+        select: { id: true, studioPermission: true, groups: { select: { groupId: true } } },
+      }),
+      client.gameAccess.findMany({ where: { gameId }, select: { userId: true, groupId: true, permissions: true } }),
+    ]);
+    return membros
+      .filter((membro) => {
+        if (!membro.studioPermission) return false;
+        if (membro.studioPermission === 'MANAGE') return GAME_PERMISSIONS.includes(permission);
+        if (!entradas.length) return PELO_ESTUDIO[membro.studioPermission].includes(permission);
+        const grupos = new Set(membro.groups.map((g) => g.groupId));
+        return entradas.some(
+          (e) => (e.userId === membro.id || (e.groupId && grupos.has(e.groupId))) && (e.permissions as GamePermission[]).includes(permission),
+        );
+      })
+      .map((membro) => membro.id);
   }
 }
 

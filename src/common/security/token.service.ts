@@ -11,6 +11,8 @@ export const TokenKind = {
   access: 'orbitplay-api',
   telemetry: 'orbitplay-telemetry',
   video: 'orbitplay-video',
+  /** Ticket de uso único para abrir o WebSocket do chat (o JWT de acesso não viaja no handshake). */
+  ws: 'orbitplay-ws',
 } as const;
 export type TokenKindName = keyof typeof TokenKind;
 

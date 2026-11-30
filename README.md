@@ -1,6 +1,6 @@
 # OrbitPlay — API
 
-Backend do OrbitPlay em NestJS + PostgreSQL (Prisma). Implementa o contrato que o app já consome pelo mock (`orbitplay-app/src/mocks/routes.ts`) e as regras do **Handoff de Desenvolvimento v1.6**, que joga para o backend permissão, preço, pagamento, saldo, XP, status e métricas.
+Backend do OrbitPlay em NestJS + PostgreSQL (Prisma). Implementa o contrato que o app consome (`orbitplay-app/src/types`, espelho de `src/contracts`) e as regras do **Handoff de Desenvolvimento v1.6**, que joga para o backend permissão, preço, pagamento, saldo, XP, status e métricas.
 
 Em 21/09/2026 a API foi completada com as telas do arquivo Figma **"Orbit Play ATUALIZADO"** (página `Design`, lido pelo MCP `figma-bridge`; a área "VERSÃO ANTIGA - DESCONSIDERAR" ficou de fora): cadastro completo do jogo, equipe e permissões por jogo, OrbitPlug-in da Unity, abas do catálogo, relatórios completos, notificações, ranking e o cálculo de XP e recompensa da tela de conclusão. A migração `20260921120000_figma_atualizado` só acrescenta colunas e tabelas.
 
@@ -32,7 +32,7 @@ npm run db:seed
 npm run start:dev
 ```
 
-Ela fica em http://localhost:3333/api — o `VITE_API_URL` do app. Para o app usar a API, `VITE_USE_MOCKS=false` no `.env.local` de `orbitplay-app`.
+Ela fica em http://localhost:3333/api — o `VITE_API_URL` do app. O app não tem mock: ele fala sempre com esta API.
 
 ### Contas de demonstração
 
@@ -69,7 +69,7 @@ O critério foi: o que resolve agora, sem custo, e pode ser trocado depois sem m
 | Banco | PostgreSQL + Prisma | — |
 | Arquivos (builds, gravações, capas) | Disco local, `STORAGE_DIR` (`StorageService`) | S3 ou Azure Blob — troca a classe |
 | Pagamento | Gateway `sandbox`, aprova na hora (`PaymentGateway`) | Mercado Pago/Pagar.me/Stripe, com webhook assinado |
-| E-mail (código do cadastro e do MFA, recuperação, convite) | SMTP de verdade com `SMTP_HOST` no .env; sem ele, sai no log da API (`MailService`) | Obrigatório em produção: a API não sobe sem `SMTP_HOST` e `MAIL_FROM` |
+| E-mail (código do cadastro e do MFA, recuperação, convite) | `SMTP_URL` (Gmail/Brevo/qualquer SMTP, grátis), `SMTP_HOST` e companhia, ou Resend; sem transporte sai só no log da API (`MailService`) | Obrigatório em produção: a API não sobe sem um transporte; domínio próprio para entregar com boa reputação |
 | Análise da sessão | Heurística local (`AnalysisService`) | Whisper + LLM, atrás de uma fila (Redis/RabbitMQ) |
 | Chat | Polling de 5 s, como o app já faz | WebSocket |
 
@@ -133,16 +133,16 @@ Tudo sob `/api`. Listas aceitam `?page=&pageSize=` e devolvem o total no cabeça
 | Preços | `GET pricing/catalog` · `POST pricing/quote` | estúdio |
 | Testes | `GET/POST tests` ⟳ · `GET tests/:id` · `PATCH tests/:id/status` · `POST tests/:id/finish` | estúdio |
 | Pagamento | `POST tests/:id/checkout` ⟳ · `GET tests/:id/payment` · `GET payments/:id` · `GET payments/:id/receipt` · `POST payments/webhooks/:provider` | estúdio MANAGE / provedor |
-| Sessões | `GET sessions` · `GET sessions/:id` · `GET sessions/:id/video` · `POST sessions/:id/validation` · `POST sessions/:id/feedback` · `POST sessions/:id/retest` | estúdio |
+| Sessões | `GET sessions` · `GET sessions/:id` · `GET sessions/:id/video` · `GET sessions/:id/answer-file` · `POST sessions/:id/validation` · `POST sessions/:id/feedback` · `POST sessions/:id/retest` | estúdio |
 | Relatórios | `GET reports/:testId` · `…/answers` · `…/insights` · `…/export?format=csv` · `…/plugin` · `…/plugin/heatmaps/:map/export?format=json\|obj` · `…/sessions/:sessionId` | estúdio com "Acessar relatórios" |
 | Dashboard | `GET studio/dashboard` | estúdio |
 | Jogador | `GET player/dashboard` · `catalog` · `participations` · `achievements` · `ranking?period=` · `games/:id/tests\|achievements\|history` · `session-review` · `session-outcome` · `PATCH player/profile` · `POST player/tutorial/seen` · `POST player/tests/:id/start` · `…/submit` ⟳ | jogador |
 | Gameplay | `POST player/participations/:id/consent` · `PATCH …/progress` · `POST …/events` · `POST …/recording` | jogador |
 | Build do tester | `GET player/tests/:id/build` · `…/build/file` (aceita `Range`) | jogador |
 | Carteira | `GET player/wallet` · `POST player/withdrawals` ⟳ | jogador |
-| Comunidade | `GET games/:gameId/community` · `GET/POST …/channels/:channelId/messages` (`?after=` / `?before=`) · `POST …/messages/:id/reaction` · `DELETE …/messages/:id` | estúdio dono / tester que jogou |
+| Comunidade | `GET games/:gameId/community` · `POST …/community/ws-ticket` (ticket de 30 s, uso único, para o WebSocket) · `GET/POST …/channels/:channelId/messages` (`?after=` / `?before=`) · `POST …/messages/:id/reaction` · `DELETE …/messages/:id` | estúdio dono / tester que jogou |
 | Notificações | `GET notifications?unread=` · `GET notifications/unread-count` · `POST notifications/:id/read` · `POST notifications/read-all` | logado |
-| Sem login | `GET public/games?tab=` · `GET public/downloads` · `GET plugin/info` | público |
+| Sem login | `GET public/games?tab=` · `GET public/downloads` · `GET plugin/info` · `GET health` (prova de vida para a hospedagem) · `GET open` (página que reabre o link do e-mail no app desktop, por `orbitplay://`) | público |
 | Conteúdo | `GET content/tutorial` | logado |
 | Central | `GET/POST admin/users` · `PATCH admin/users/:id` · `…/status` · `…/role` · `POST …/password-reset` · `GET admin/audit-logs` · `GET/POST admin/studios` · `POST admin/studios/:id/balance` · `GET admin/withdrawals` · `PATCH admin/withdrawals/:id` | Owner / Admin |
 
@@ -211,3 +211,21 @@ O que o app já chama continua funcionando com o mesmo formato. Mas algumas tela
 - **Links reais do plug-in e dos instaladores:** `pluginInfo` e `appDownloads` na tabela `Setting` apontam para `/files/downloads/...`; troque pelas URLs de verdade quando os arquivos existirem.
 - **Contrato:** as grades de pergunta não têm linhas e colunas separadas.
 - **Fora do escopo do Figma atualizado:** as ideias das notas soltas (pacotes Free/Starter/Pro/Enterprise, gift cards, sorteios, títulos de perfil) e as páginas do menu sem frame (Benchmark, Plug-in Telemetria, Tutorial e formação do estúdio, Ajuda).
+
+## Deploy com Docker
+
+O `Dockerfile` (multi-stage, Node 22) gera a imagem de produção; o `.dockerignore` deixa de fora `node_modules`, `.env`, `storage`, testes e docs. **Os dois entram no git** — as hospedagens (Render, Koyeb) montam a imagem a partir do repositório.
+
+```bash
+docker build -t orbitplay-api .
+docker run --env-file .env -p 3333:3333 -v orbitplay-storage:/app/storage orbitplay-api
+```
+
+- Na subida ele roda `prisma migrate deploy` (migrações aditivas) e depois a API. O seed **não** roda: em produção ele é bloqueado; para dados de demonstração rode-o do seu computador apontando `DATABASE_URL` para o banco da hospedagem.
+- `GET /api/health` responde `{ "status": "ok" }` sem consultar o banco (usado no `HEALTHCHECK` e no health check da hospedagem).
+- Variáveis obrigatórias: `DATABASE_URL`, `JWT_SECRET` (32+ caracteres aleatórios), `APP_URL` e `PUBLIC_API_URL` em https. Para homologação/demo: `DEPLOY_ENV=staging` e `ALLOW_SANDBOX_PAYMENTS=true`. Detalhes e as demais no `.env.example`.
+- Postgres gerenciado (Neon etc.): use a conexão **direta** (sem pooler) em `DATABASE_URL`, com `?sslmode=require`, porque as migrações não rodam atrás de um pooler.
+- Hospedagens gratuitas apagam o disco a cada deploy. Para os arquivos sobreviverem, use `STORAGE_DRIVER=s3`: tudo que a API aceita sobe para um bucket compatível com S3 (Supabase Storage, Cloudflare R2, Backblaze, MinIO) e o disco vira só cópia de trabalho (builds e gravações voltam do bucket sob demanda, com `Range`; capas e avatares saem pela URL pública do bucket). As variáveis `S3_*` estão no `.env.example`.
+- Supabase Storage (gratuito, sem cartão): crie um bucket **público**, gere uma chave em *Storage > S3 Connection* e preencha `S3_ENDPOINT` (`https://<ref>.supabase.co/storage/v1/s3`), `S3_REGION` (a do projeto), `S3_BUCKET`, as duas chaves e `S3_PUBLIC_URL` (`https://<ref>.supabase.co/storage/v1/object/public/<bucket>`). Limite do plano gratuito: 1 GB no total e 50 MB por arquivo — ajuste `BUILD_MAX_SIZE_MB` (ex.: 50).
+- `render.yaml` descreve o serviço no Render (plano gratuito: dorme após ~15 min sem uso e a primeira requisição depois leva 30–60 s). Os segredos são preenchidos no painel, nunca no arquivo.
+

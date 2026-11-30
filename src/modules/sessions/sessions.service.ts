@@ -13,8 +13,11 @@ import { ErrorCode } from '../../common/constants/error-codes';
 import type { RequestUser } from '../../common/interfaces/jwt-payload.interface';
 import { pageArgs } from '../../common/pagination/pagination';
 import { TokenService } from '../../common/security/token.service';
+import { AnswerFilesService } from '../../common/storage/answer-files.service';
 import { StorageService } from '../../common/storage/storage.service';
 import { formatBRL } from '../../common/utils/money';
+import { SettingsService } from '../../common/settings/settings.service';
+import { DEFAULT_REWARD_BONUSES } from '../../common/settings/settings.defaults';
 import type { RetestInviteInfo, Session } from '../../contracts';
 import { PrismaService } from '../../prisma/prisma.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -26,7 +29,8 @@ import type { SessionValidationDto } from './dto/session-validation.dto';
 import { sessionInclude, toSession, type SessionRow } from './session.mapper';
 
 const FINALIDADE_VIDEO = 'session-video';
-const VIDEO_TTL_SEGUNDOS = 3600;
+/** Link do vídeo: 5 minutos (auditoria B-02). Quem passar disso pede a sessão de novo e recebe um link novo. */
+const VIDEO_TTL_SEGUNDOS = 300;
 
 /** Sessões enviadas, na visão do estúdio dono do teste (Tela 12, RN-01). */
 @Injectable()
@@ -37,9 +41,11 @@ export class SessionsService {
     private readonly prisma: PrismaService,
     private readonly tokens: TokenService,
     private readonly storage: StorageService,
+    private readonly answerFiles: AnswerFilesService,
     private readonly access: GameAccessService,
     private readonly achievements: AchievementsService,
     private readonly notifications: NotificationsService,
+    private readonly settings: SettingsService,
     config: ConfigService,
   ) {
     this.publicApiUrl = config.getOrThrow<string>('app.publicApiUrl');
@@ -56,19 +62,27 @@ export class SessionsService {
       this.prisma.session.findMany({ where, include: sessionInclude, orderBy: { submittedAt: 'desc' }, ...pageArgs(query) }),
       this.prisma.session.count({ where }),
     ]);
-    return { items: await Promise.all(rows.map((row) => this.withVideo(row))), total };
+    return { items: await Promise.all(rows.map((row) => this.withVideo(row, user.id))), total };
   }
 
   async findOne(user: RequestUser, id: string): Promise<Session> {
     await this.access.assertForSession(user, id, 'VIEW_REPORTS');
-    return this.withVideo(await this.findOwnedRow(studioIdOf(user), id));
+    return this.withVideo(await this.findOwnedRow(studioIdOf(user), id), user.id);
+  }
+
+  /** Caminho do arquivo enviado como resposta, conferindo o link temporário. */
+  answerFilePath(sessionId: string, token: string | undefined): Promise<string> {
+    return this.answerFiles.pathOf(sessionId, token);
   }
 
   /** Caminho do vídeo, conferindo o link temporário. */
   async videoPath(sessionId: string, token: string | undefined): Promise<string> {
     try {
-      const { sub, purpose } = await this.tokens.verify<{ sub: string; purpose: string }>('video', token ?? '');
-      if (purpose !== FINALIDADE_VIDEO || sub !== sessionId) throw new Error('finalidade');
+      const { sub, purpose, uid } = await this.tokens.verify<{ sub: string; purpose: string; uid?: string }>('video', token ?? '');
+      if (purpose !== FINALIDADE_VIDEO || sub !== sessionId || !uid) throw new Error('finalidade');
+      // O link é de quem o pediu: se essa conta deixou de existir ou foi suspensa, o link para de valer.
+      const dono = await this.prisma.user.findUnique({ where: { id: uid }, select: { status: true, removedFromStudioAt: true } });
+      if (!dono || dono.status !== 'ACTIVE' || dono.removedFromStudioAt) throw new Error('conta');
     } catch {
       throw new UnauthorizedException({ message: 'Link do vídeo inválido ou expirado.' });
     }
@@ -79,7 +93,7 @@ export class SessionsService {
     });
     const key = sessao?.participation.videoKey;
     if (!key) throw new NotFoundException({ message: 'Esta sessão não tem gravação.' });
-    return this.storage.pathOf(key, 'private');
+    return this.storage.localPath(key);
   }
 
   /**
@@ -107,6 +121,17 @@ export class SessionsService {
         throw new ConflictException({ message: 'Esta sessão já foi avaliada.', code: ErrorCode.SESSION_ALREADY_VALIDATED });
       }
 
+      // Bônus de bug que só o tester informou (sem evento do jogo ou do plug-in) esperou esta aprovação (M-06).
+      let extra = 0;
+      if (approved && participacao.bugBonusWithheld && sessao.bugsFound > 0) {
+        extra = (await this.settings.get('rewardBonuses', DEFAULT_REWARD_BONUSES)).bugReportedCents;
+        if (extra > 0) {
+          await tx.participation.update({ where: { id: participacao.id }, data: { rewardCents: { increment: extra } } });
+          await tx.ledgerEntry.updateMany({ where: { participationId: participacao.id }, data: { amountCents: { increment: extra } } });
+          participacao.rewardCents += extra;
+        }
+      }
+
       // Desde que a recompensa cai no saldo no envio do teste, o lançamento já
       // nasce AVAILABLE e aprovar não paga de novo. Sessões antigas ainda têm o
       // lançamento PENDING (valor em "em análise") e seguem o fluxo de antes.
@@ -119,14 +144,16 @@ export class SessionsService {
       });
 
       if (jaNoSaldo) {
-        // Recusada: estorna o que foi creditado, sem deixar o saldo negativo
-        // caso o tester já tenha sacado parte do valor.
+        // Recusada: estorna tudo o que foi creditado. Se o tester já sacou parte,
+        // o saldo fica negativo — é a dívida dele, que bloqueia novos saques
+        // (mínimo de saque) até as próximas recompensas cobrirem.
         if (!approved) {
-          const perfil = await tx.playerProfile.findUniqueOrThrow({ where: { userId: participacao.playerId } });
           await tx.playerProfile.update({
             where: { userId: participacao.playerId },
-            data: { balanceCents: { decrement: Math.min(participacao.rewardCents, perfil.balanceCents) } },
+            data: { balanceCents: { decrement: participacao.rewardCents } },
           });
+        } else if (extra > 0) {
+          await tx.playerProfile.update({ where: { userId: participacao.playerId }, data: { balanceCents: { increment: extra } } });
         }
       } else {
         await tx.playerProfile.update({
@@ -265,10 +292,12 @@ export class SessionsService {
     return row;
   }
 
-  /** O `<video>` do app não manda o token, então a URL leva um link que vale uma hora. */
-  private async withVideo(row: SessionRow): Promise<Session> {
+  /** O `<video>` do app não manda o token, então a URL leva um link que vale 15 minutos. */
+  private async withVideo(row: SessionRow, viewerId: string): Promise<Session> {
+    // Arquivos enviados como resposta viram links temporários antes de a sessão sair da API.
+    row = { ...row, answers: (await this.answerFiles.resolveAll(row.id, row.answers as Record<string, unknown>)) as SessionRow['answers'] };
     if (!row.participation.videoKey) return toSession(row, null);
-    const token = await this.tokens.sign('video', { sub: row.id, purpose: FINALIDADE_VIDEO }, VIDEO_TTL_SEGUNDOS);
+    const token = await this.tokens.sign('video', { sub: row.id, purpose: FINALIDADE_VIDEO, uid: viewerId }, VIDEO_TTL_SEGUNDOS);
     return toSession(row, `${this.publicApiUrl}/sessions/${row.id}/video?token=${token}`);
   }
 }

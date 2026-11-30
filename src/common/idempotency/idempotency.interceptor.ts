@@ -53,8 +53,13 @@ export class IdempotencyInterceptor implements NestInterceptor {
           code: 'IDEMPOTENCY_KEY_REUSED',
         });
       }
-      if (anterior.statusCode === null) throw emAndamento();
-      return of(anterior.body);
+      if (anterior.statusCode === null) {
+        // Marcador sem resposta há mais de 5 min: o processo caiu no meio. Libera a chave em vez de responder "em andamento" para sempre.
+        if (Date.now() - anterior.createdAt.getTime() < 5 * 60_000) throw emAndamento();
+        await this.prisma.idempotencyRecord.deleteMany({ where: { userId, key, statusCode: null } });
+      } else {
+        return of(anterior.body);
+      }
     }
 
     try {

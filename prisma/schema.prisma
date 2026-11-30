@@ -266,6 +266,9 @@ model EmailVerification {
   expiresAt DateTime
   /// Tentativas erradas deste código; no limite, só um código novo resolve.
   attempts  Int      @default(0)
+  /// Quantos códigos saíram na janela de 1 h; reemitir herda as tentativas já gastas (teto de e-mails por conta).
+  issuedCount Int    @default(1)
+  windowStart DateTime @default(now())
   createdAt DateTime @default(now())
 }
 
@@ -522,6 +525,8 @@ model Participation {
   progress        Float               @default(0)
   rewardCents     Int
   rewardStatus    RewardStatus        @default(PENDING)
+  /// Bug informado só pelo tester (sem evento do jogo ou do plug-in): o bônus de bug espera a aprovação do estúdio (auditoria M-06).
+  bugBonusWithheld Boolean            @default(false)
   xpEarned        Int                 @default(0)
   consentAt       DateTime?
   videoKey        String?
@@ -575,6 +580,8 @@ model Session {
 
   insights      Insight[]
   retestInvites RetestInvite[]
+
+  @@index([submittedAt])
 }
 
 /// "Solicitar novo teste" (Figma `329:9178`): o estúdio chama o mesmo tester para outro teste do jogo.
@@ -603,9 +610,12 @@ model SessionEvent {
   label           String
   detail          String?
   payload         Json?
+  /// APP (registrado pelo tester), PLUGIN (telemetria do jogo) ou SYSTEM (gerado pela API).
+  source          String        @default("APP")
   createdAt       DateTime      @default(now())
 
   @@index([participationId])
+  @@index([participationId, type, label])
 }
 
 model Insight {
@@ -849,6 +859,15 @@ model IdempotencyRecord {
   createdAt  DateTime @default(now())
 
   @@id([userId, key])
+}
+
+/// Janela do rate limit das rotas sensíveis (login, cadastro, recuperação), compartilhada entre as instâncias da API.
+model RateLimitWindow {
+  key     String   @id
+  count   Int
+  resetAt DateTime
+
+  @@index([resetAt])
 }
 
 /// Tokens de acesso encerrados antes de vencer (logout). A guarda recusa o `jti` listado.

@@ -9,7 +9,6 @@ import {
   IsString,
   IsUrl,
   MaxLength,
-  MinLength,
   ValidateIf,
 } from 'class-validator';
 import { IsStrongPassword } from '../../../common/security/password-policy';

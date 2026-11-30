@@ -1,67 +1,91 @@
-import { Injectable, Logger, type OnModuleDestroy, ServiceUnavailableException } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
+import { Injectable, Logger, type OnModuleDestroy } from '@nestjs/common';
 import { createTransport, type Transporter } from 'nodemailer';
-
-interface MailConfig {
-  host: string;
-  port: number;
-  secure: boolean;
-  user: string;
-  pass: string;
-  from: string;
-}
+import type SMTPPool from 'nodemailer/lib/smtp-pool';
+import { isProduction, isTest, mailFrom, resendApiKey, smtpUrl } from '../../config/env';
 
 /**
- * Envio de e-mail: código de verificação do cadastro, código do MFA, link de
- * nova senha e convites.
+ * Envio de e-mail. O transporte vem do ambiente, nesta ordem:
  *
- * Com `SMTP_HOST` no .env, sai por SMTP de verdade (qualquer provedor: Gmail,
- * Outlook, Resend, SendGrid, SES). Sem ele, em desenvolvimento o e-mail inteiro
- * sai no log para teste; em produção a API nem sobe sem SMTP (`configuration.ts`).
+ *  1. `SMTP_URL` — qualquer servidor SMTP, inclusive os grátis: Gmail (senha de app, 500 por dia),
+ *     Brevo (300 por dia) ou o SMTP do seu domínio. Entrega a qualquer destinatário, sem domínio próprio.
+ *  2. `RESEND_API_KEY` — a API do Resend (sem domínio verificado só entrega ao dono da conta).
+ *  3. Nenhum: em desenvolvimento o e-mail — inclusive o link de redefinição — sai no log para teste;
+ *     em produção nada é enviado e o erro fica registrado.
  *
- * O corpo nunca é logado quando o envio é real: o código e o link são credenciais.
+ * Em teste nunca se envia nem se loga o corpo. Em produção o corpo NUNCA é logado (o link de redefinição é
+ * uma credencial) e o destinatário sai mascarado.
  */
 @Injectable()
 export class MailService implements OnModuleDestroy {
   private readonly logger = new Logger(MailService.name);
-  private readonly config: MailConfig;
-  private readonly transporte: Transporter | null;
+  private smtp?: { url: string; transporte: Transporter };
 
-  constructor(config: ConfigService) {
-    this.config = config.getOrThrow<MailConfig>('mail');
-    this.transporte = this.config.host
-      ? createTransport({
-          host: this.config.host,
-          port: this.config.port,
-          secure: this.config.secure,
-          auth: this.config.user ? { user: this.config.user, pass: this.config.pass } : undefined,
-          // Conexão lenta não segura a requisição do cadastro por minutos.
-          connectionTimeout: 10_000,
-          greetingTimeout: 10_000,
-          socketTimeout: 20_000,
-        })
-      : null;
-  }
-
-  /** Falhou o envio: 503 com mensagem para a tela. O motivo técnico fica só no log. */
   async send(to: string, subject: string, body: string): Promise<void> {
-    if (!this.transporte) {
-      this.logger.log(`E-mail para ${to} — ${subject}\n${body}`);
+    if (!isTest()) {
+      const url = smtpUrl();
+      if (url) return this.enviarPorSmtp(url, to, subject, body);
+      const chave = resendApiKey();
+      if (chave) return this.enviarPeloResend(chave, to, subject, body);
+    }
+    if (isProduction()) {
+      this.logger.error(`Transporte de e-mail não configurado: "${subject}" não foi enviado.`);
       return;
     }
-
-    try {
-      await this.transporte.sendMail({ from: this.config.from || this.config.user, to, subject, text: body });
-      this.logger.log(`E-mail enviado para ${to} — ${subject}`);
-    } catch (erro) {
-      this.logger.error(`Falha ao enviar "${subject}" para ${to}: ${(erro as Error).message}`);
-      throw new ServiceUnavailableException({
-        message: 'Não foi possível enviar o e-mail agora. Tente de novo em instantes.',
-      });
-    }
+    // O e-mail é dado pessoal: sai mascarado. O corpo (link de redefinição) só aparece fora de teste e de produção.
+    const comCorpo = !isTest();
+    this.logger.log(`E-mail para ${mascarar(to)} — ${subject}${comCorpo ? `\n${body}` : ''}`);
   }
 
   onModuleDestroy(): void {
-    this.transporte?.close();
+    this.smtp?.transporte.close();
   }
+
+  /** Falha do provedor não derruba a rota (a recuperação de senha responde igual para qualquer e-mail). */
+  private async enviarPorSmtp(url: string, to: string, subject: string, body: string): Promise<void> {
+    try {
+      // Uma conexão reaproveitada (pool) em vez de abrir TLS a cada e-mail; recria se a URL mudar.
+      if (this.smtp?.url !== url) {
+        this.smtp?.transporte.close();
+        this.smtp = { url, transporte: createTransport(opcoesDoSmtp(url)) };
+      }
+      await this.smtp.transporte.sendMail({ from: mailFrom(), to, subject, text: body });
+    } catch (erro) {
+      this.logger.error(`Falha ao enviar e-mail por SMTP para ${mascarar(to)}: ${(erro as Error).message}`);
+    }
+  }
+
+  private async enviarPeloResend(chave: string, to: string, subject: string, body: string): Promise<void> {
+    try {
+      const resposta = await fetch('https://api.resend.com/emails', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${chave}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ from: mailFrom(), to: [to], subject, text: body }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!resposta.ok) this.logger.error(`Resend recusou o e-mail para ${mascarar(to)}: HTTP ${resposta.status}.`);
+    } catch (erro) {
+      this.logger.error(`Falha ao enviar e-mail para ${mascarar(to)}: ${(erro as Error).message}`);
+    }
+  }
+}
+
+/** `smtps://` fala TLS desde o começo (porta 465); `smtp://` sobe para TLS com STARTTLS (587) e recusa texto puro. */
+export function opcoesDoSmtp(url: string): SMTPPool.Options {
+  const u = new URL(url);
+  const seguro = u.protocol === 'smtps:';
+  return {
+    host: u.hostname,
+    port: Number(u.port) || (seguro ? 465 : 587),
+    secure: seguro,
+    requireTLS: !seguro,
+    auth: u.username ? { user: decodeURIComponent(u.username), pass: decodeURIComponent(u.password) } : undefined,
+    pool: true,
+    connectionTimeout: 10_000,
+    socketTimeout: 15_000,
+  };
+}
+
+function mascarar(email: string): string {
+  const [usuario, dominio] = email.split('@');
+  return dominio ? `${usuario.slice(0, 1)}***@${dominio}` : '***';
 }

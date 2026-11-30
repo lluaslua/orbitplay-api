@@ -5,7 +5,12 @@
  * Em produção (`NODE_ENV=production`) a API se recusa a subir com configuração
  * insegura: segredo fraco, CORS aberto, gateway de pagamento de teste.
  */
-const SEGREDOS_FRACOS = ['troque-este-segredo', 'changeme', 'secret', 'jwt_secret', 'sandbox'];
+const SEGREDOS_FRACOS = ['troque-este-segredo', 'troque-por-um-segredo', 'segredo', 'changeme', 'secret', 'jwt_secret', 'sandbox'];
+
+/** Frase em texto corrido (só letras e hífen) ou com poucos caracteres distintos não é segredo aleatório. */
+function entropiaBaixa(segredo: string): boolean {
+  return new Set(segredo).size < 16 || /^[a-z-]+$/i.test(segredo);
+}
 
 function inteiro(nome: string, padrao: number): number {
   const valor = process.env[nome];
@@ -29,13 +34,24 @@ export default () => {
     .map((origem) => origem.trim())
     .filter(Boolean);
   const provider = process.env.PAYMENT_PROVIDER ?? 'sandbox';
+  const driver = process.env.STORAGE_DRIVER === 's3' ? 's3' : 'local';
+  if (process.env.STORAGE_DRIVER && !['local', 's3'].includes(process.env.STORAGE_DRIVER)) {
+    throw new Error('STORAGE_DRIVER precisa ser "local" ou "s3".');
+  }
+  if (driver === 's3') {
+    const faltando = ['S3_ENDPOINT', 'S3_BUCKET', 'S3_ACCESS_KEY_ID', 'S3_SECRET_ACCESS_KEY', 'S3_PUBLIC_URL'].filter((nome) => !process.env[nome]);
+    if (faltando.length) throw new Error(`STORAGE_DRIVER=s3 exige: ${faltando.join(', ')}.`);
+  }
 
   if (production) {
     const problemas: string[] = [];
-    if (secret.length < 32 || SEGREDOS_FRACOS.some((fraco) => secret.toLowerCase().includes(fraco))) {
+    if (secret.length < 32 || entropiaBaixa(secret) || SEGREDOS_FRACOS.some((fraco) => secret.toLowerCase().includes(fraco))) {
       problemas.push('JWT_SECRET precisa ter 32+ caracteres aleatórios (ex.: `openssl rand -base64 48`).');
     }
     if (corsOrigins.includes('*')) problemas.push('CORS_ORIGINS não pode ser "*".');
+    if (corsOrigins.includes('null') && process.env.ALLOW_NULL_ORIGIN !== 'true') {
+      problemas.push('CORS_ORIGINS não deve conter "null" em produção (qualquer página sandbox se apresenta assim). ALLOW_NULL_ORIGIN=true libera só se o app Electron ainda precisar.');
+    }
     if (provider === 'sandbox' && process.env.ALLOW_SANDBOX_PAYMENTS !== 'true') {
       problemas.push('PAYMENT_PROVIDER=sandbox aprova pagamentos sem cobrar: use um gateway real.');
     }
@@ -43,12 +59,23 @@ export default () => {
     if (!process.env.APP_URL?.startsWith('https://') && process.env.ALLOW_INSECURE_APP_URL !== 'true') {
       problemas.push('APP_URL precisa ser https:// em produção (o link de redefinição de senha usa).');
     }
-    if (!process.env.SMTP_HOST || !process.env.MAIL_FROM) {
-      problemas.push('SMTP_HOST e MAIL_FROM são obrigatórios em produção: sem e-mail ninguém confirma o cadastro nem recupera a senha.');
+    // Válvulas de escape (I-04): ligadas em produção real publicam teste sem cobrança ou link de senha por HTTP.
+    // As duas que enfraquecem cobrança e link só valem com `DEPLOY_ENV=staging`; a da origem "null" (app Electron) só avisa.
+    const staging = process.env.DEPLOY_ENV === 'staging';
+    for (const flag of ['ALLOW_SANDBOX_PAYMENTS', 'ALLOW_INSECURE_APP_URL']) {
+      if (process.env[flag] === 'true' && !staging) problemas.push(`${flag}=true só é aceito com DEPLOY_ENV=staging.`);
+    }
+    const ligadas = ['ALLOW_NULL_ORIGIN', 'ALLOW_SANDBOX_PAYMENTS', 'ALLOW_INSECURE_APP_URL', 'ALLOW_SEED_IN_PRODUCTION'].filter(
+      (flag) => process.env[flag] === 'true',
+    );
+    if (ligadas.length && !problemas.length) {
+      console.warn(`[segurança] Válvula(s) de escape ligada(s) em produção: ${ligadas.join(', ')}. Desligue se não forem mesmo necessárias.`);
+    }
+    if (!process.env.SMTP_URL && !process.env.SMTP_HOST && !process.env.RESEND_API_KEY) {
+      problemas.push('Configure o e-mail (SMTP_URL, SMTP_HOST ou RESEND_API_KEY): sem ele ninguém confirma o cadastro nem recupera a senha.');
     }
     if (problemas.length) throw new Error(`Configuração insegura para produção:\n - ${problemas.join('\n - ')}`);
   } else if (secret.length < 32) {
-    // eslint-disable-next-line no-console
     console.warn('[segurança] JWT_SECRET com menos de 32 caracteres: aceitável só em desenvolvimento.');
   }
 
@@ -82,6 +109,17 @@ export default () => {
     storage: {
       dir: process.env.STORAGE_DIR ?? 'storage',
       buildMaxSizeMb: inteiro('BUILD_MAX_SIZE_MB', 4096),
+      /** `local` (disco) ou `s3` (Supabase Storage, R2, Backblaze, MinIO...): em hospedagem com disco efêmero, use `s3`. */
+      driver: driver,
+      s3: {
+        endpoint: process.env.S3_ENDPOINT ?? '',
+        region: process.env.S3_REGION ?? 'us-east-1',
+        bucket: process.env.S3_BUCKET ?? '',
+        accessKeyId: process.env.S3_ACCESS_KEY_ID ?? '',
+        secretAccessKey: process.env.S3_SECRET_ACCESS_KEY ?? '',
+        /** Endereço público do bucket: é a base das URLs de capas e avatares. */
+        publicUrl: (process.env.S3_PUBLIC_URL ?? '').replace(/\/+$/, ''),
+      },
     },
     wallet: {
       /** Segundos até o Pix simulado "pagar" um saque. 0 desliga: o saque fica em análise até a Central processar. */
@@ -92,16 +130,6 @@ export default () => {
       /** Segredo HMAC do webhook do provedor (obrigatório para o webhook ser aceito). */
       webhookSecret: process.env.PAYMENT_WEBHOOK_SECRET ?? '',
       webhookToleranceSeconds: inteiro('PAYMENT_WEBHOOK_TOLERANCE_SECONDS', 300),
-    },
-    /** Envio de e-mail por SMTP. Sem `SMTP_HOST`, em desenvolvimento o e-mail sai só no log. */
-    mail: {
-      host: process.env.SMTP_HOST ?? '',
-      port: inteiro('SMTP_PORT', 587),
-      /** true na porta 465 (TLS direto); na 587 o TLS vem pelo STARTTLS. */
-      secure: process.env.SMTP_SECURE === 'true',
-      user: process.env.SMTP_USER ?? '',
-      pass: process.env.SMTP_PASS ?? '',
-      from: process.env.MAIL_FROM ?? '',
     },
   };
 };

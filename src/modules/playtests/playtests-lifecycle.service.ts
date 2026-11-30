@@ -41,6 +41,25 @@ export class PlaytestsLifecycleService implements OnModuleInit, OnModuleDestroy 
   async tick(): Promise<void> {
     await this.closeExpired();
     await this.retryAnalyses();
+    await this.cleanupExpired();
+  }
+
+  private ultimaLimpeza = 0;
+
+  /** Uma vez por hora: o que venceu (tokens revogados, chaves de idempotência, links de senha) não precisa ficar no banco. */
+  async cleanupExpired(): Promise<void> {
+    if (Date.now() - this.ultimaLimpeza < 3_600_000) return;
+    this.ultimaLimpeza = Date.now();
+    try {
+      const agora = new Date();
+      await this.prisma.revokedToken.deleteMany({ where: { expiresAt: { lt: agora } } });
+      await this.prisma.idempotencyRecord.deleteMany({ where: { createdAt: { lt: new Date(Date.now() - 24 * 3_600_000) } } });
+      await this.prisma.passwordResetToken.deleteMany({ where: { OR: [{ usedAt: { not: null } }, { expiresAt: { lt: agora } }] } });
+      await this.prisma.rateLimitWindow.deleteMany({ where: { resetAt: { lt: agora } } });
+      await this.prisma.emailVerification.deleteMany({ where: { expiresAt: { lt: agora } } });
+    } catch (erro) {
+      this.logger.error('Falha ao limpar registros vencidos', erro as Error);
+    }
   }
 
   async closeExpired(): Promise<void> {

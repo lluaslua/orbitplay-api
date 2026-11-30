@@ -51,7 +51,9 @@ export function configureApp(app: NestExpressApplication): void {
   const padrao = json({ limit: LIMITE_PADRAO, verify: guardaCorpo });
   app.use((request: Request, response: Response, next: NextFunction) => {
     const caminho = request.path.startsWith(`/${prefix}`) ? request.path.slice(prefix.length + 1) : request.path;
-    return (ROTAS_COM_IMAGEM.test(caminho) ? grande : padrao)(request, response, next);
+    // O corpo grande só vale para escrita: GET/DELETE nessas rotas não precisam de 20 MB.
+    const escrita = request.method === 'POST' || request.method === 'PUT' || request.method === 'PATCH';
+    return (escrita && ROTAS_COM_IMAGEM.test(caminho) ? grande : padrao)(request, response, next);
   });
   app.use(urlencoded({ extended: false, limit: '100kb' }));
 

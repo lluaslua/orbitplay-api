@@ -3,7 +3,7 @@ import type { Prisma } from '@prisma/client';
 import { rm } from 'node:fs/promises';
 import { ErrorCode } from '../../common/constants/error-codes';
 import type { RequestUser } from '../../common/interfaces/jwt-payload.interface';
-import { assertPlausibleEvents } from '../../common/security/telemetry-limits';
+import { assertPlausibleEvents, MAX_BUGS_PER_PARTICIPATION, rejected } from '../../common/security/telemetry-limits';
 import { StorageService } from '../../common/storage/storage.service';
 import { VIDEO_TYPES } from '../../common/storage/upload-filters';
 import { DEFAULT_PLAY_RULES } from '../../common/settings/settings.defaults';
@@ -69,6 +69,13 @@ export class GameplayService {
       participacao.startedAt,
       await this.prisma.sessionEvent.count({ where: { participationId: participacao.id } }),
     );
+    const novosBugs = eventos.filter((e) => e.type === 'BUG').length;
+    if (novosBugs > 0) {
+      const bugsGravados = await this.prisma.sessionEvent.count({ where: { participationId: participacao.id, type: 'BUG' } });
+      if (bugsGravados + novosBugs > MAX_BUGS_PER_PARTICIPATION) {
+        throw rejected('Limite de bugs registrados nesta sessão atingido.');
+      }
+    }
     const { count } = await this.prisma.sessionEvent.createMany({
       data: eventos.map((evento) => ({
         participationId: participacao.id,
@@ -144,6 +151,7 @@ export class GameplayService {
           participationId: participacao.id,
           atSecond: atualizada.activeSeconds,
           type: 'BUG',
+          source: 'SYSTEM',
           label: 'O jogo fechou com erro',
           detail: `Código de saída ${dto.exitCode}.`,
         },

@@ -1,0 +1,23 @@
+# Fora da imagem: dependências (o build instala as dele), saídas, dados locais e segredos.
+node_modules
+dist
+coverage
+storage
+.pgdata
+.env
+.env.*
+!.env.example
+*.log
+*.tsbuildinfo
+.git
+.github
+.claude
+# Testes e documentação não vão para produção
+test
+docs
+samples
+scripts
+README.md
+AGENTS.md
+Dockerfile
+.dockerignore

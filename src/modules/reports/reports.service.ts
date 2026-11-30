@@ -1,28 +1,16 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
-import type { Insight, Prisma } from '@prisma/client';
+import type { Prisma } from '@prisma/client';
 import { GameAccessService } from '../../common/access/game-access.service';
 import { ARCHETYPE_TONES, TEST_MODEL_LABELS } from '../../common/constants/domain.constants';
 import type { RequestUser } from '../../common/interfaces/jwt-payload.interface';
 import { pageArgs } from '../../common/pagination/pagination';
-import { clock } from '../../common/utils/dates';
-import { formatScore } from '../../common/utils/money';
+import { AnswerFilesService, isAnswerFile } from '../../common/storage/answer-files.service';
 import { average, ratio, round, sum } from '../../common/utils/numbers';
-import type {
-  ArchetypeId,
-  HeatmapExport,
-  InsightTone,
-  PluginDetection,
-  PluginReport,
-  ReportAnswers,
-  ReportInsight,
-  ReportQuestionSummary,
-  ReportStatus,
-  SessionDetail,
-  TestReport,
-} from '../../contracts';
+import type { ArchetypeId, ReportAnswers, ReportInsight, ReportQuestionSummary, ReportStatus, SessionDetail, TestReport } from '../../contracts';
 import { PrismaService } from '../../prisma/prisma.service';
-import type { AnswersQueryDto, HeatmapExportQueryDto, InsightsQueryDto, PluginReportQueryDto } from './dto/reports-query.dto';
-import { buildHeatmap } from './heatmap';
+import type { AnswersQueryDto, InsightsQueryDto } from './dto/reports-query.dto';
+import { jsonObjectOrNull } from '../../common/json';
+import { naoEncontrado, numero, toReportInsight } from './report-format';
 
 const SEMANA_MS = 7 * 86_400_000;
 
@@ -38,6 +26,7 @@ export class ReportsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly access: GameAccessService,
+    private readonly answerFiles: AnswerFilesService,
   ) {}
 
   /** Relatório do teste — Figma `326:6452`. */
@@ -96,7 +85,7 @@ export class ReportsService {
 
     let open: TestReport['ratings']['open'] = { title: 'Sem pergunta aberta', answers: 0, quotes: [] };
     if (aberta) {
-      const textos = respostas.map((r) => r[aberta.id]).filter((v): v is string => typeof v === 'string' && !!v.trim());
+      const textos = respostas.map((r) => r[aberta.id]).filter((v): v is string => typeof v === 'string' && !!v.trim() && !isAnswerFile(v));
       open = {
         title: `Pergunta ${numero(indiceAberta)} - ${aberta.label}`,
         answers: textos.length,
@@ -160,80 +149,6 @@ export class ReportsService {
     };
   }
 
-  /** Relatório do Orbit Plug-in — Figma `427:3376`. */
-  async getPluginReport(user: RequestUser, testId: string, escolha: PluginReportQueryDto = {}): Promise<PluginReport> {
-    await this.access.assertForTest(user, testId, 'VIEW_REPORTS');
-    const teste = await this.prisma.playtest.findFirst({
-      where: { id: testId },
-      include: {
-        build: true,
-        insights: { orderBy: { createdAt: 'asc' } },
-        participations: {
-          where: { session: { isNot: null }, status: { not: 'REJECTED' } },
-          include: { events: { where: { type: { in: ['TRIGGER', 'POSITION'] } }, select: { type: true, label: true, atSecond: true } } },
-        },
-      },
-    });
-    if (!teste) throw naoEncontrado();
-    if (!teste.plugin) throw new NotFoundException({ message: 'Este teste não usa o Orbit Plug-in.' });
-
-    const gatilhos = ((teste.build?.pluginTriggers ?? []) as unknown as PluginDetection[]).filter((g) => g.enabled);
-    const mapas = ((teste.build?.pluginHeatmaps ?? []) as unknown as PluginDetection[]).filter((m) => m.enabled);
-    const doBloco = (scope: Insight['scope'], kind: Insight['kind']) =>
-      teste.insights.filter((i) => i.scope === scope && i.kind === kind).map(toReportInsight);
-
-    const total = teste.participations.length;
-    const selecionado = gatilhos.find((g) => g.name === escolha.trigger) ?? gatilhos[0];
-    const ativacoes = teste.participations.map((p) =>
-      p.events.filter((e) => e.type === 'TRIGGER' && e.label === selecionado?.name),
-    );
-    const primeiras = ativacoes.filter((a) => a.length).map((a) => Math.min(...a.map((e) => e.atSecond)));
-    const quantas = sum(ativacoes.map((a) => a.length));
-    const mapaSelecionado = (mapas.find((m) => m.name === escolha.map) ?? mapas[0])?.name ?? '';
-    const imagens = teste.heatmapImages as Record<string, string>;
-
-    return {
-      testId: teste.id,
-      gameId: teste.gameId,
-      testName: teste.title,
-      testKind: teste.kind,
-      geral: {
-        sessions: teste.participations.filter((p) => p.events.length > 0).length,
-        heatmaps: mapas.length,
-        activeTriggers: gatilhos.length,
-        findings: teste.insights.filter((i) => i.scope !== 'REPORT' && i.kind === 'FINDING').length,
-        suggestions: teste.insights.filter((i) => i.scope !== 'REPORT' && i.kind === 'SUGGESTION').length,
-      },
-      heatmap: {
-        registered: mapas.length,
-        suggestions: doBloco('HEATMAP', 'SUGGESTION').length,
-        selected: mapaSelecionado,
-        findings: doBloco('HEATMAP', 'FINDING'),
-        aiSuggestions: doBloco('HEATMAP', 'SUGGESTION'),
-        maps: mapas.map((m) => m.name),
-        imageUrl: imagens[mapaSelecionado] ?? '',
-      },
-      triggers: {
-        registered: gatilhos.length,
-        suggestions: doBloco('TRIGGER', 'SUGGESTION').length,
-        selected: selecionado?.name ?? '',
-        findings: doBloco('TRIGGER', 'FINDING'),
-        aiSuggestions: doBloco('TRIGGER', 'SUGGESTION'),
-        names: gatilhos.map((g) => g.name),
-        detail: {
-          name: selecionado?.name ?? '-',
-          type: selecionado?.varType ?? '-',
-          typeTone: tomDoTipo(selecionado?.varType),
-          presence: `${Math.round(ratio(primeiras.length, total) * 100)}%`,
-          activations: `${quantas} ativações`,
-          averageRate: `${formatScore(ratio(quantas, total))} por sessão`,
-          averageTime: minutos(average(primeiras)),
-        },
-      },
-      insights: teste.insights.filter((i) => i.kind === 'INSIGHT' && i.scope === 'REPORT' && !i.sessionId).map(toReportInsight),
-    };
-  }
-
   /** Detalhamento de uma sessão — Figma `329:9178`. A sessão tem de ser deste teste (Tela 12, RN-01). */
   async getSessionDetail(user: RequestUser, testId: string, sessionId: string): Promise<SessionDetail> {
     await this.access.assertForTest(user, testId, 'VIEW_REPORTS');
@@ -252,7 +167,7 @@ export class ReportsService {
     if (!sessao) throw new NotFoundException({ message: 'Sessão não encontrada.' });
 
     const participacao = sessao.participation;
-    const analise = sessao.analysis as unknown as Analise | null;
+    const analise = jsonObjectOrNull<Analise>(sessao.analysis, 'Session.analysis');
     const rotulos = await this.labels();
     const arquetipo = (participacao.player.player?.archetype ?? 'EXPLORER') as ArchetypeId;
 
@@ -341,6 +256,14 @@ export class ReportsService {
       return resumo;
     });
 
+    // Arquivos enviados como resposta saem como link temporário, nunca como a referência interna.
+    for (const pergunta of questions) {
+      if (!pergunta.texts) continue;
+      pergunta.texts = await Promise.all(
+        pergunta.texts.map(async (t) => ({ ...t, text: String(await this.answerFiles.resolve(t.sessionId, t.text)) })),
+      );
+    }
+
     return {
       testId,
       totalSessions: validas.length,
@@ -369,60 +292,6 @@ export class ReportsService {
     return { items: rows.map(toReportInsight), total };
   }
 
-  /** Botões de exportar: uma linha por sessão válida, com as respostas em colunas. */
-  async exportCsv(user: RequestUser, testId: string): Promise<{ fileName: string; csv: string }> {
-    await this.access.assertForTest(user, testId, 'VIEW_REPORTS');
-    const teste = await this.prisma.playtest.findUniqueOrThrow({
-      where: { id: testId },
-      include: {
-        questions: { orderBy: { position: 'asc' } },
-        participations: {
-          where: { session: { isNot: null }, status: { not: 'REJECTED' } },
-          include: { player: { select: { name: true, player: { select: { playerType: true, archetype: true } } } }, session: true },
-        },
-      },
-    });
-
-    const cabecalho = [
-      'sessao', 'data', 'tester', 'tipo_de_jogador', 'arquetipo', 'duracao_s', 'formulario_s',
-      'nota_ia', 'nota_geral', 'bugs', 'recompensa_centavos', 'status_recompensa',
-      ...teste.questions.map((q, i) => `P${numero(i)} ${q.label}`),
-    ];
-    const linhas = teste.participations
-      .sort((a, b) => a.session!.submittedAt.getTime() - b.session!.submittedAt.getTime())
-      .map((p) => {
-        const s = p.session!;
-        const respostas = s.answers as Record<string, unknown>;
-        return [
-          s.id, s.submittedAt.toISOString(), p.player.name, p.player.player?.playerType ?? '', p.player.player?.archetype ?? '',
-          s.durationSeconds, s.formSeconds ?? '', s.feedbackQuality, s.overallRating ?? '', s.bugsFound, p.rewardCents, p.rewardStatus,
-          ...teste.questions.map((q) => {
-            const valor = respostas[q.id];
-            return Array.isArray(valor) ? valor.join('; ') : (valor ?? '');
-          }),
-        ];
-      });
-
-    const csv = [cabecalho, ...linhas].map((linha) => linha.map(celulaCsv).join(',')).join('\r\n');
-    // BOM: o Excel em português abre o UTF-8 com acentos certos.
-    return { fileName: `relatorio-${testId}.csv`, csv: `\uFEFF${csv}\r\n` };
-  }
-
-  /**
-   * Mapa de calor de um mapa do plug-in, montado dos eventos POSITION e DEATH
-   * enviados pelo jogo. `format=obj` é o "Baixar mapa .OBJ" / "Exportar para unity".
-   */
-  async heatmapExport(user: RequestUser, testId: string, map: string, query: HeatmapExportQueryDto): Promise<HeatmapExport> {
-    await this.access.assertForTest(user, testId, 'VIEW_REPORTS');
-    const participacoes = await this.prisma.participation.findMany({
-      where: { playtestId: testId, session: { isNot: null }, status: { not: 'REJECTED' } },
-      select: { events: { where: { type: { in: ['POSITION', 'DEATH'] }, label: map }, select: { type: true, payload: true } } },
-    });
-    const eventos = participacoes.flatMap((p) => p.events);
-    if (!eventos.length) throw new NotFoundException({ message: `Nenhuma posição registrada no mapa "${map}".` });
-    return buildHeatmap(map, eventos, query.cell ?? 1, participacoes.filter((p) => p.events.length).length);
-  }
-
   private async labels() {
     const [tipos, arquetipos] = await Promise.all([
       this.prisma.playerTypeConfig.findMany({ select: { id: true, name: true } }),
@@ -435,25 +304,6 @@ export class ReportsService {
   }
 }
 
-function toReportInsight(insight: Insight): ReportInsight {
-  return {
-    id: insight.id,
-    title: insight.title,
-    category: insight.category,
-    categoryTone: insight.categoryTone as InsightTone,
-    text: insight.text,
-    sessionId: insight.sessionId,
-    at: insight.atSecond === null ? null : clock(insight.atSecond),
-  };
-}
-
-/** Aspas quando precisa, e sem deixar o Excel executar fórmula. */
-function celulaCsv(valor: unknown): string {
-  let texto = String(valor ?? '');
-  if (typeof valor === 'string' && /^[=+\-@]/.test(texto)) texto = `'${texto}`;
-  return /[",\r\n;]/.test(texto) ? `"${texto.replace(/"/g, '""')}"` : texto;
-}
-
 /** Fatias de rosca, na ordem da maior para a menor. */
 function distribuicao(ids: string[], nomes: Map<string, string>): { label: string; value: number }[] {
   const contagem = new Map<string, number>();
@@ -463,23 +313,3 @@ function distribuicao(ids: string[], nomes: Map<string, string>): { label: strin
     .map(([id, value]) => ({ label: nomes.get(id) ?? id, value }));
 }
 
-function tomDoTipo(varType: string | undefined): InsightTone {
-  if (!varType) return 'jade';
-  if (varType.startsWith('Vector3')) return 'amethyst';
-  if (varType.startsWith('Time')) return 'sapphire';
-  return 'jade';
-}
-
-/** "05m42s". */
-function minutos(segundos: number): string {
-  const total = Math.round(segundos);
-  return `${String(Math.floor(total / 60)).padStart(2, '0')}m${String(total % 60).padStart(2, '0')}s`;
-}
-
-function numero(indice: number): string {
-  return String(indice + 1).padStart(2, '0');
-}
-
-function naoEncontrado() {
-  return new NotFoundException({ message: 'Relatório não encontrado.' });
-}
